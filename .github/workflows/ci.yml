@@ -6,6 +6,22 @@ on:
   pull_request:
     branches: [master, main]
 
+# Every step here only reads the checkout: the crate is built and tested, and
+# the two script gates read committed files. Say so explicitly instead of
+# inheriting the repository default, so a future change that wants to write
+# (upload an artifact, comment on a pull request) has to ask for it.
+permissions:
+  contents: read
+
+# A newer push supersedes the run for the same ref: only the newest verdict
+# describes that branch, and the superseded three-OS matrix would burn runner
+# minutes to prove a commit nobody is waiting on. Pull requests are keyed by
+# their own ref, so a branch never cancels the run of the pull request it
+# belongs to.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   ci:
     name: ${{ matrix.os }}
