@@ -974,6 +974,12 @@ fn handle_focus_routing_key(key: &KeyEvent, app: &mut App) -> Option<bool> {
         app.status_message = String::from("Minimap zoom cancelled");
         return Some(false);
     }
+    // A zoom-to-rectangle drag on the canvas is the same transient state: Esc
+    // drops the rectangle and leaves the view (and the camera) as it was.
+    if key.code == KeyCode::Esc && app.graph_zoom_rect.take().is_some() {
+        app.status_message = String::from("Zoom rectangle cancelled");
+        return Some(false);
+    }
     // The module UI's minimap marquee is the same kind of transient state on its
     // own pane (module-ui-navigation D4): Esc drops the marquee, leaves the zoom
     // and the pane untouched, and the next Esc closes the view as before.
@@ -2781,6 +2787,9 @@ pub fn handle_graph_window_frame(frame: &crate::gui::WindowFrame, app: &mut App)
     let Some((camera, origin)) = sync_window_camera(frame, app) else {
         app.hovered_graph_node = None;
         app.hovered_group = None;
+        // A rectangle whose camera vanished mid-drag (grouping change, patch
+        // load) cannot be fitted to anything; drop it with the camera.
+        app.graph_zoom_rect = None;
         return;
     };
     let world = graph_world_sizes(app);
@@ -2792,13 +2801,32 @@ pub fn handle_graph_window_frame(frame: &crate::gui::WindowFrame, app: &mut App)
     let group_hit = group_hover_target(app, &world, world_point);
     let node_hit = node_hover_target(app, &world, world_point, camera.zoom);
     publish_graph_hover(app, group_hit, node_hit);
+    // The right button owns the zoom-to-rectangle drag. Claimed here, on the
+    // press frame, because `WindowFrame` carries no press origin: a rectangle
+    // that starts on the minimap panel must not zoom the world beneath it.
+    let mods = app.pointer_mods;
+    if apply_zoom_rect_press(frame, app, origin, mods) {
+        return;
+    }
+    if apply_zoom_rect_drag(frame, app, mods) {
+        return;
+    }
     commit_window_marquee(frame, app);
     commit_window_selection(frame, app);
 
-    if frame.primary_pressed && handle_window_press(frame, app, node_hit, &camera, origin) {
+    // Ctrl+primary is the mouse pan (`sync_window_camera` above already applied
+    // its delta): it must not also select, open a group, anchor a minimap
+    // marquee or grab a node.
+    if !mods.ctrl
+        && frame.primary_pressed
+        && handle_window_press(frame, app, node_hit, &camera, origin)
+    {
         return;
     }
-    if apply_window_drag(frame, app, &camera, origin) {
+    if !mods.ctrl && apply_window_drag(frame, app, &camera, origin) {
+        return;
+    }
+    if release_zoom_rect(app, &camera, origin, mods) {
         return;
     }
     if release_minimap_drag(frame, app, origin) {
@@ -3429,8 +3457,112 @@ fn release_minimap_drag(
     true
 }
 
-/// Apply a press that landed on group `group`; `true` = the group consumed it.
+/// Minimum span of a zoom-to-rectangle drag, in window points. A shorter drag
+/// on either axis is consumed but moves nothing, so a right click never lurches
+/// the camera.
+const ZOOM_RECT_MIN_PX: f32 = 4.0;
+
+/// Whether a window-space point lies on the graph minimap panel. The panel is
+/// published canvas-relative by the painter, so the pane origin is added here.
+fn minimap_claims_point(app: &crate::app::App, pointer: (f32, f32), origin: (f32, f32)) -> bool {
+    app.graph_minimap_panel_egui.is_some_and(|panel| {
+        let window = egui::Rect::from_min_size(
+            egui::pos2(panel.min.x + origin.0, panel.min.y + origin.1),
+            panel.size(),
+        );
+        window.contains(egui::pos2(pointer.0, pointer.1))
+    })
+}
+
+/// Anchor a zoom-to-rectangle drag on the secondary-button press frame.
+/// `true` = the press is the rectangle's, so the frame is done.
 ///
+/// A press on the minimap panel is refused: the map owns its own corner, and a
+/// rectangle that started there would zoom the world beneath a panel that is
+/// drawn over it.
+fn apply_zoom_rect_press(
+    frame: &crate::gui::WindowFrame,
+    app: &mut crate::app::App,
+    origin: (f32, f32),
+    mods: crate::app::PointerMods,
+) -> bool {
+    if !mods.secondary_pressed {
+        return false;
+    }
+    let Some(pointer) = frame.pointer else {
+        return false;
+    };
+    if minimap_claims_point(app, pointer, origin) {
+        return false;
+    }
+    app.graph_zoom_rect = Some((pointer.0, pointer.1, pointer.0, pointer.1));
+    true
+}
+
+/// Extend the live zoom-to-rectangle drag to this frame's pointer; `true` = a
+/// drag is in flight and owns the frame.
+fn apply_zoom_rect_drag(
+    frame: &crate::gui::WindowFrame,
+    app: &mut crate::app::App,
+    mods: crate::app::PointerMods,
+) -> bool {
+    if !mods.secondary_down {
+        return false;
+    }
+    let Some((ax, ay, _cx, _cy)) = app.graph_zoom_rect else {
+        return false;
+    };
+    let Some(pointer) = frame.pointer else {
+        return true;
+    };
+    app.graph_zoom_rect = Some((ax, ay, pointer.0, pointer.1));
+    true
+}
+
+/// Finish a zoom-to-rectangle drag on the secondary-button release: fit the
+/// camera to the world rect the rectangle covers, through the same
+/// `fit_to_world_with_nodes` the minimap region zoom and `Shift+Z` use, and
+/// latch the fitted-zoom preset so `+`/`-` step from this frame. A drag shorter
+/// than [`ZOOM_RECT_MIN_PX`] on either axis is consumed and does nothing.
+/// `true` = the release belonged to the rectangle.
+fn release_zoom_rect(
+    app: &mut crate::app::App,
+    camera: &crate::graph_render::GraphCamera,
+    origin: (f32, f32),
+    mods: crate::app::PointerMods,
+) -> bool {
+    if !mods.secondary_released {
+        return false;
+    }
+    let Some((ax, ay, cx, cy)) = app.graph_zoom_rect.take() else {
+        return false;
+    };
+    if (cx - ax).abs() < ZOOM_RECT_MIN_PX || (cy - ay).abs() < ZOOM_RECT_MIN_PX {
+        return true;
+    }
+    let a = camera.pixel_to_world(ax - origin.0, ay - origin.1);
+    let b = camera.pixel_to_world(cx - origin.0, cy - origin.1);
+    let (min_x, max_x) = (a.0.min(b.0), a.0.max(b.0));
+    let (min_y, max_y) = (a.1.min(b.1), a.1.max(b.1));
+    let (vw, vh) = app.graph_canvas_px.unwrap_or((800.0, 600.0));
+    app.graph_camera = Some(crate::graph_render::GraphCamera::fit_to_world_with_nodes(
+        crate::graph_render::WorldBounds {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        },
+        app.graph_fit_node_world(),
+        (vw, vh),
+        0.0,
+    ));
+    app.graph_zoom_preset = App::GRAPH_ZOOM_FIT_INDEX as u8;
+    app.status_message =
+        format!("Zoom rectangle: world ({min_x:.0}, {min_y:.0})-({max_x:.0}, {max_y:.0})");
+    true
+}
+
+/// Apply a press that landed on group `group`; `true` = the group consumed it.
 /// A collapsed box opens the group instead of selecting: the box is not a node, so
 /// it must not fall through to selecting whichever member's frame happens to sit
 /// under the point, and the members stay reachable through expand or isolate
@@ -8330,6 +8462,177 @@ mod tests {
         // A minimap click must not start a node drag or change the selection.
         assert!(app.graph_drag.is_none());
         assert!(app.selected_circuit().is_none());
+    }
+
+    #[test]
+    fn graph_window_right_drag_zooms_to_the_rectangle() {
+        use crate::gui::WindowFrame;
+        // graph-rect-zoom-and-ctrl-pan: the right button draws a rectangle and
+        // the release frames the world under it. The graph pane sits at a
+        // non-zero origin so a missing pane-origin subtraction cannot pass.
+        let mut app = app_with_graph_window();
+        app.graph_canvas_px = Some((800.0, 600.0));
+        let pane = app
+            .pane_holding(ViewType::Graph)
+            .expect("the open graph owns a pane");
+        app.pane_hit_rects = vec![(pane, crate::app::Rect::new(120, 60, 800, 600))];
+        let (ox, oy) = graph_pane_origin(&app);
+        assert_eq!(
+            (ox, oy),
+            (120.0, 60.0),
+            "fixture guard: pane origin is offset"
+        );
+        let start = (300.0f32, 240.0f32);
+        let end = (760.0f32, 540.0f32);
+        let camera_before = app.graph_camera.expect("camera seeded");
+
+        app.pointer_mods = crate::app::PointerMods {
+            secondary_pressed: true,
+            secondary_down: true,
+            ..Default::default()
+        };
+        handle_graph_window_frame(
+            &WindowFrame {
+                pointer: Some(start),
+                ..Default::default()
+            },
+            &mut app,
+        );
+        assert_eq!(
+            app.graph_zoom_rect,
+            Some((start.0, start.1, start.0, start.1)),
+            "the press anchors the rectangle"
+        );
+        assert_eq!(
+            app.graph_camera,
+            Some(camera_before),
+            "the camera cannot jump on the press frame"
+        );
+
+        app.pointer_mods = crate::app::PointerMods {
+            secondary_down: true,
+            ..Default::default()
+        };
+        handle_graph_window_frame(
+            &WindowFrame {
+                pointer: Some(end),
+                ..Default::default()
+            },
+            &mut app,
+        );
+        assert_eq!(
+            app.graph_zoom_rect,
+            Some((start.0, start.1, end.0, end.1)),
+            "the drag tracks the far corner"
+        );
+
+        app.pointer_mods = crate::app::PointerMods {
+            secondary_released: true,
+            ..Default::default()
+        };
+        handle_graph_window_frame(
+            &WindowFrame {
+                pointer: Some(end),
+                ..Default::default()
+            },
+            &mut app,
+        );
+        assert!(app.graph_zoom_rect.is_none(), "the release clears the rect");
+        let a = camera_before.pixel_to_world(start.0 - ox, start.1 - oy);
+        let b = camera_before.pixel_to_world(end.0 - ox, end.1 - oy);
+        let expected = crate::graph_render::GraphCamera::fit_to_world_with_nodes(
+            crate::graph_render::WorldBounds {
+                min_x: a.0.min(b.0),
+                min_y: a.1.min(b.1),
+                max_x: a.0.max(b.0),
+                max_y: a.1.max(b.1),
+            },
+            app.graph_fit_node_world(),
+            (800.0, 600.0),
+            0.0,
+        );
+        assert_eq!(
+            app.graph_camera,
+            Some(expected),
+            "the release frames the world rect under the pane-relative rectangle"
+        );
+        assert_eq!(
+            app.graph_zoom_preset,
+            App::GRAPH_ZOOM_FIT_INDEX as u8,
+            "the fitted-zoom preset latches so +/- steps from this frame"
+        );
+        assert!(
+            app.status_message.starts_with("Zoom rectangle:"),
+            "status: {}",
+            app.status_message
+        );
+    }
+
+    #[test]
+    fn graph_window_right_press_on_the_minimap_starts_no_rectangle() {
+        use crate::gui::WindowFrame;
+        let mut app = app_with_graph_window();
+        publish_test_minimap(&mut app);
+        let (ox, oy) = graph_pane_origin(&app);
+        let (px, py, mw, mh) = (10.0f32, 100.0f32, 180.0f32, 120.0f32);
+        app.pointer_mods = crate::app::PointerMods {
+            secondary_pressed: true,
+            secondary_down: true,
+            ..Default::default()
+        };
+        handle_graph_window_frame(
+            &WindowFrame {
+                pointer: Some((px + mw / 2.0 + ox, py + mh / 2.0 + oy)),
+                ..Default::default()
+            },
+            &mut app,
+        );
+        assert!(
+            app.graph_zoom_rect.is_none(),
+            "the minimap panel owns its corner: no canvas rectangle starts there"
+        );
+    }
+
+    #[test]
+    fn graph_window_ctrl_primary_drag_pans_without_selecting_or_grabbing() {
+        use crate::gui::WindowFrame;
+        // graph-rect-zoom-and-ctrl-pan: Ctrl+primary is the mouse pan. The
+        // pan_delta reaches the camera, and the same press must not select the
+        // node under it or start a node drag.
+        let mut app = app_with_graph_window();
+        let node_id = app.graph.as_ref().unwrap().nodes[0].id.clone();
+        let (x, y) = app.graph_positions[0];
+        let (ox, oy) = graph_pane_origin(&app);
+        let before = app.graph_camera.expect("camera seeded");
+        app.pointer_mods = crate::app::PointerMods {
+            ctrl: true,
+            ..Default::default()
+        };
+        handle_graph_window_frame(
+            &WindowFrame {
+                pointer: Some((x + ox, y + oy)),
+                primary_pressed: true,
+                primary_down: true,
+                pan_delta: (6.0, -4.0),
+                ..Default::default()
+            },
+            &mut app,
+        );
+        let after = app.graph_camera.expect("camera stays seeded");
+        assert_eq!(
+            after.pan,
+            (before.pan.0 + 6.0, before.pan.1 - 4.0),
+            "the ctrl drag pans by the frame delta"
+        );
+        assert!(
+            app.graph_drag.is_none(),
+            "a ctrl+primary press grabs no node"
+        );
+        assert_ne!(
+            app.selected_circuit(),
+            Some(&node_id),
+            "a ctrl+primary press selects nothing"
+        );
     }
 
     #[test]

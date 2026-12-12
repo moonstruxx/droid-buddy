@@ -197,6 +197,15 @@ fn setup_shift_colour(app: &mut App) {
     app.active_shift = Some(patch::ShiftGroup::Group2);
 }
 
+/// The zoom-to-rectangle shot (change `graph-pointer-gestures`): the graph
+/// pane with a rectangle in flight, the state the right-button drag paints.
+/// Field write before paint only — deterministic, no input.
+fn setup_zoom_rect(app: &mut App) {
+    setup_graph(app);
+    // Corners inside the right big pane (window-space, 1280 x 800 viewport).
+    app.graph_zoom_rect = Some((760.0, 90.0, 1150.0, 620.0));
+}
+
 fn setup_graph(app: &mut App) {
     // Two-big-pane arrangement (module UI left, graph right): close the
     // startup source viewer first — while a small-class view is open the
@@ -398,6 +407,16 @@ fn shots() -> Vec<Shot> {
             fixture: "fixtures/graph_dependency_walk.ini",
             setup: setup_force_sliders,
         },
+        // Zoom-to-rectangle check (change `graph-pointer-gestures`): the graph
+        // pane with a rectangle in flight, exactly the state the right-button
+        // drag paints. The corners are window-space and land inside the
+        // two-big-pane graph half, so the shot proves the rubber band is drawn
+        // over the scene and clipped to the pane.
+        Shot {
+            file: "graph-zoom-rectangle.png",
+            fixture: "fixtures/graph_dependency_walk.ini",
+            setup: setup_zoom_rect,
+        },
         // The scale anchor (perf-gate `SCALE_ANCHOR`, 509 sections): renders
         // must be stable here too, not just on the small specs.
         Shot {
@@ -480,7 +499,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 fn usage() -> ! {
     eprintln!("usage: screenshots [--root DIR] [--out DIR] [--bless] [--only a,b,c]");
     eprintln!(
-        "  shots: module-ui, module-ui-labels, module-ui-fit-rack, graph, source-viewer, optimizer, faceplate-rotary-stack, button-led-composition, led-register-colour, unreferenced-elements, shift-colour, s10-switch-kinds, sections-lanes, sections-scale, force-arrangement, large-startup, large-graph"
+        "  shots: module-ui, module-ui-labels, module-ui-fit-rack, graph, source-viewer, optimizer, faceplate-rotary-stack, button-led-composition, led-register-colour, unreferenced-elements, shift-colour, s10-switch-kinds, sections-lanes, sections-scale, force-arrangement, graph-zoom-rectangle, large-startup, large-graph"
     );
     std::process::exit(2);
 }
@@ -538,6 +557,7 @@ fn main() {
         "sections-lanes",
         "sections-scale",
         "force-arrangement",
+        "graph-zoom-rectangle",
         "large-startup",
         "large-graph",
     ];

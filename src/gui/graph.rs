@@ -461,6 +461,11 @@ pub(super) fn frame_marquee(
     if !i.pointer.primary_down() {
         return None;
     }
+    // Ctrl+primary is the graph's mouse pan, never a marquee: the same press
+    // must not also select whatever the rectangle covers.
+    if i.modifiers.ctrl || i.modifiers.command {
+        return None;
+    }
     let origin = i.pointer.press_origin()?;
     if consume.is_some_and(|rect| rect.contains(origin)) {
         return None;
@@ -483,11 +488,16 @@ pub(super) fn frame_marquee(
 /// fresh press that is not a marquee (a node grab or a plain empty click)
 /// clears it, and anything else keeps it. Pure so the marquee lifecycle tests
 /// without a window.
-pub(super) fn next_selection(frame: &WindowFrame, previous: &[usize]) -> Vec<usize> {
+///
+/// `ctrl` is the pan modifier: a Ctrl+primary press is a camera pan, not a
+/// click on the canvas, so it must not clear the committed selection (the
+/// `Shift+Z` frame-selection would otherwise lose its target every time the
+/// operator pans with the mouse).
+pub(super) fn next_selection(frame: &WindowFrame, previous: &[usize], ctrl: bool) -> Vec<usize> {
     if let Some(marquee) = &frame.marquee {
         return marquee.nodes.clone();
     }
-    if frame.primary_pressed {
+    if frame.primary_pressed && !ctrl {
         return Vec::new();
     }
     previous.to_vec()
@@ -765,6 +775,22 @@ fn paint_polish(
             0.0,
             egui::Color32::TRANSPARENT,
             egui::Stroke::new(1.0, rgb(accent)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    // The live zoom-to-rectangle drag (graph-rect-zoom-and-ctrl-pan): a
+    // highlight-coloured frame with no fill — a fill would wash the labels it
+    // covers, and the release *changes the camera* rather than selecting. Corners
+    // are window-space, so they paint as-is; the two never coexist (left button
+    // vs right button).
+    if let Some((ax, ay, cx, cy)) = app.and_then(|app| app.graph_zoom_rect) {
+        let rect = egui::Rect::from_two_pos(egui::pos2(ax, ay), egui::pos2(cx, cy));
+        let theme = crate::theme::active();
+        painter.rect(
+            rect,
+            0.0,
+            egui::Color32::TRANSPARENT,
+            egui::Stroke::new(2.0, theme.egui_color(theme.graph_node_highlight)),
             egui::StrokeKind::Inside,
         );
     }
@@ -2898,19 +2924,22 @@ mod tests {
             primary_pressed: false,
             ..WindowFrame::default()
         };
-        prev = next_selection(&dragging, &prev);
+        prev = next_selection(&dragging, &prev, false);
         assert_eq!(prev, vec![0, 1]);
         // The release frame has no marquee (primary no longer down) and no
         // fresh press: the committed selection survives.
         let released = WindowFrame::default();
-        assert_eq!(next_selection(&released, &prev), vec![0, 1]);
+        assert_eq!(next_selection(&released, &prev, false), vec![0, 1]);
         // A fresh press that is not a marquee (a node grab or empty click)
         // clears the window-local selection.
         let pressed = WindowFrame {
             primary_pressed: true,
             ..WindowFrame::default()
         };
-        assert!(next_selection(&pressed, &prev).is_empty());
+        assert!(next_selection(&pressed, &prev, false).is_empty());
+        // A Ctrl+primary press is the pan gesture, not a canvas click: the
+        // committed selection stays so `Shift+Z` still has a target.
+        assert_eq!(next_selection(&pressed, &prev, true), vec![0, 1]);
     }
 
     #[test]

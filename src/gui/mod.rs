@@ -245,6 +245,10 @@ pub struct GraphWindow {
     /// Cleared when a new scene replaces the current one (stale indices must
     /// not survive a graph rebuild).
     selected_nodes: Vec<usize>,
+    /// The last frame's pointer modifiers and secondary-button edges, mirrored
+    /// from the paint path so the selection commit below can tell a Ctrl+primary
+    /// pan from a plain canvas press (`graph::next_selection`).
+    pointer_mods: crate::app::PointerMods,
 }
 
 /// Reports a failed GPU init once; the window stays open but unpainted and
@@ -412,7 +416,12 @@ impl GraphWindow {
         // (graph-view-aspect-and-zoom 2.0): `marquee` names the drag frame only,
         // `selection` the set after every frame.
         .map(|mut frame| {
-            self.selected_nodes = graph::next_selection(&frame, &self.selected_nodes);
+            // The paint pass wrote this frame's modifiers onto `App`; mirror them
+            // here so the selection commit can tell a Ctrl+primary pan from a
+            // plain canvas press.
+            self.pointer_mods = app.pointer_mods;
+            self.selected_nodes =
+                graph::next_selection(&frame, &self.selected_nodes, self.pointer_mods.ctrl);
             frame.selection.clone_from(&self.selected_nodes);
             frame
         })
@@ -1042,22 +1051,27 @@ fn window_frame_from_input(
     picker_open: bool,
     keys: Vec<WindowGraphKey>,
     scene: Option<&SceneSpec>,
-) -> WindowFrame {
+) -> (WindowFrame, crate::app::PointerMods) {
     let pointer = i
         .pointer
         .latest_pos()
         .map(|p| (p.x, p.y))
         .filter(|&(px, py)| !sliders_panel.is_some_and(|rect| rect.contains(egui::pos2(px, py))));
-    // Task 3.2/3.3: middle-drag pans the shared camera, wheel zooms about the
-    // cursor, and an empty-canvas left drag selects nodes. `smooth_scroll_delta.y`
+    // egui reports Command on macOS for Control; the handler treats the pair as
+    // one modifier (`winit_modifiers`), so the pointer gesture does too.
+    let ctrl = i.modifiers.ctrl || i.modifiers.command;
+    // Task 3.2/3.3 + graph-rect-zoom: middle-drag pans, and so does Ctrl+primary
+    // (the requested mouse-only pan: the left button alone stays the marquee and
+    // node drag, the right button zooms to a rectangle). `smooth_scroll_delta.y`
     // is positive when scrolling down (zoom out), so the negation makes
     // wheel-up zoom in.
-    let pan_delta = if !picker_open && i.pointer.middle_down() {
-        let d = i.pointer.delta();
-        (d.x, d.y)
-    } else {
-        (0.0, 0.0)
-    };
+    let pan_delta =
+        if !picker_open && (i.pointer.middle_down() || (ctrl && i.pointer.primary_down())) {
+            let d = i.pointer.delta();
+            (d.x, d.y)
+        } else {
+            (0.0, 0.0)
+        };
     let zoom = if !picker_open && i.smooth_scroll_delta.y.abs() > f32::EPSILON {
         let factor = ((-i.smooth_scroll_delta.y) * graph::ZOOM_SENSITIVITY).exp();
         let factor = factor.clamp(1.0 / graph::MAX_ZOOM_STEP, graph::MAX_ZOOM_STEP);
@@ -1065,17 +1079,26 @@ fn window_frame_from_input(
     } else {
         None
     };
-    WindowFrame {
-        pointer,
-        primary_pressed: i.pointer.primary_pressed(),
-        primary_down: i.pointer.primary_down(),
-        primary_released: i.pointer.primary_released(),
-        keys,
-        pan_delta,
-        zoom,
-        marquee: graph::frame_marquee(scene, i, sliders_panel),
-        selection: Vec::new(),
-    }
+    let mods = crate::app::PointerMods {
+        ctrl,
+        secondary_pressed: i.pointer.secondary_pressed(),
+        secondary_down: i.pointer.secondary_down(),
+        secondary_released: i.pointer.secondary_released(),
+    };
+    (
+        WindowFrame {
+            pointer,
+            primary_pressed: i.pointer.primary_pressed(),
+            primary_down: i.pointer.primary_down(),
+            primary_released: i.pointer.primary_released(),
+            keys,
+            pan_delta,
+            zoom,
+            marquee: graph::frame_marquee(scene, i, sliders_panel),
+            selection: Vec::new(),
+        },
+        mods,
+    )
 }
 
 impl EguiSurface {
@@ -1197,9 +1220,15 @@ impl EguiSurface {
         // Task 3.1: snapshot the processed input so the loop can drive `App`
         // mutations (hit-testing happens in handler.rs against the shared
         // camera).
-        let window_frame = self
+        // Task 3.1: snapshot the processed input so the loop can drive `App`
+        // mutations (hit-testing happens in handler.rs against the shared
+        // camera). The pointer modifiers and secondary-button edges ride a
+        // second value onto `App`, where the handler reads them; the frame struct
+        // stays a pure input snapshot for the graph surface.
+        let (window_frame, pointer_mods) = self
             .context
             .input(|i| window_frame_from_input(i, sliders_panel, picker_open, window_keys, scene));
+        app.pointer_mods = pointer_mods;
         self.winit_state
             .handle_platform_output(window, full_output.platform_output);
 
@@ -1381,6 +1410,88 @@ mod tests {
         assert_eq!(frame.pan_delta, (0.0, 0.0));
         assert_eq!(frame.zoom, None);
         assert_eq!(frame.marquee, None);
+    }
+
+    #[test]
+    fn ctrl_primary_drag_reports_a_pan_and_suppresses_the_marquee() {
+        // graph-rect-zoom-and-ctrl-pan: the input snapshot turns Ctrl+primary
+        // into the pan channel and stops the marquee from also claiming the
+        // same drag, so panning never selects what the rectangle covers.
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let scene = SceneSpec {
+            background: (0, 0, 0),
+            nodes: vec![],
+            edges: vec![],
+            clusters: vec![],
+        };
+        let captured = std::cell::RefCell::new(None);
+        let step = |events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let value = ui
+                    .ctx()
+                    .input(|i| window_frame_from_input(i, None, false, Vec::new(), Some(&scene)));
+                *captured.borrow_mut() = Some(value);
+            });
+            // The harness owns no renderer: drop the delta explicitly rather
+            // than tripping epaint's debug drop assertion.
+            out.textures_delta.clear();
+            captured.borrow_mut().take().expect("one frame captured")
+        };
+        let press = |mods: egui::Modifiers| {
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(100.0, 100.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: mods,
+            }]
+        };
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let plain = egui::Modifiers::default();
+
+        // Plain left drag: no pan, and the empty-canvas rectangle is a marquee.
+        let mut events = vec![egui::Event::ModifiersChanged(plain)];
+        events.extend(press(plain));
+        let _ = step(events);
+        let (frame, mods) = step(vec![
+            egui::Event::ModifiersChanged(plain),
+            egui::Event::PointerMoved(egui::pos2(200.0, 170.0)),
+        ]);
+        assert_eq!(frame.pan_delta, (0.0, 0.0), "left drag does not pan");
+        assert!(
+            frame.marquee.is_some(),
+            "an empty-canvas left drag is still the marquee"
+        );
+        assert!(!mods.ctrl, "no ctrl in a plain frame");
+
+        // Ctrl+left drag: the same gesture is the pan and nothing else. The
+        // modifier arrives as the event winit forwards (`ModifiersChanged`),
+        // exactly as `egui-winit` delivers it in the running app.
+        let mut events = vec![egui::Event::ModifiersChanged(ctrl)];
+        events.extend(press(ctrl));
+        let _ = step(events);
+        let (frame, mods) = step(vec![
+            egui::Event::ModifiersChanged(ctrl),
+            egui::Event::PointerMoved(egui::pos2(240.0, 200.0)),
+        ]);
+        assert!(mods.ctrl, "ctrl is carried to the handler");
+        assert!(
+            frame.pan_delta != (0.0, 0.0),
+            "ctrl+left drag reports a pan delta: {frame:?}"
+        );
+        assert!(
+            frame.marquee.is_none(),
+            "ctrl+left drag must not also marquee-select"
+        );
     }
 
     #[test]

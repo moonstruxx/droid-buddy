@@ -22,6 +22,7 @@ through the app's real egui dispatch — headless, no window, no hand captures.
 | `sections-lanes.png` | `fixtures/graph_topology_error.ini` | + signal-flow graph (right big) in `LayoutMode::Sections` (`setup_sections`): one patch-order lane row carrying both banner groups as contiguous bands |
 | `sections-scale.png` | `fixtures/own_scale.ini` | same arrangement over the 509-section scale anchor: the width-aware lanes wrap into a ~1.34 aspect grid of rows instead of a 40:1 ribbon |
 | `force-arrangement.png` | `fixtures/graph_dependency_walk.ini` | + signal-flow graph (right big) in `LayoutMode::Force` with the arrangement-aware `S` panel open (`setup_force_sliders`): the solved force layout separated into non-intersecting bodies beside the panel's Repulsion / Cohesion / Cable rows |
+| `graph-zoom-rectangle.png` | `fixtures/graph_dependency_walk.ini` | + signal-flow graph (right big) with a zoom-to-rectangle drag in flight (`setup_zoom_rect`): the yellow rectangle the right-button drag paints over the scene, clipped to the pane |
 
 Two more renders (`large-startup`, `large-graph` over the scale anchor
 `fixtures/own_scale.ini`, 509 sections) are stability-only: hashed, compared,

@@ -187,6 +187,10 @@ pub fn keybindings(view: HelpView) -> Vec<(&'static str, &'static str)> {
             ("g s", "open select-state menu"),
             ("+/-", "camera zoom"),
             ("arrows", "pan camera"),
+            // graph-rect-zoom-and-ctrl-pan: the canvas pointer contract.
+            ("right-drag", "zoom to dragged rectangle"),
+            ("Ctrl+drag", "pan camera"),
+            ("middle-drag", "pan camera"),
             ("click minimap", "pan camera to clicked position"),
             ("drag minimap", "zoom to dragged region"),
             ("Alt+[/Alt+]", "cable tension"),

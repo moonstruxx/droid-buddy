@@ -233,6 +233,30 @@ pub struct Rect {
     pub height: u16,
 }
 
+/// Pointer modifiers and the non-primary button edges for the current window
+/// frame, published by the window loop before the handler runs.
+///
+/// They live on `App` rather than in [`crate::gui::WindowFrame`] because every
+/// consumer is handler-side (`handle_graph_window_frame`) and the frame struct
+/// is built as a full literal in a hundred tests; one state slot keeps the
+/// input contract in one place without that churn.
+///
+/// `ctrl` covers Control **and** Command (egui reports both as "command" on
+/// macOS), the same pairing [`crate::handler::winit_modifiers`] applies. A
+/// Ctrl+primary drag is the mouse pan gesture and must not select, marquee or
+/// drag a node; the secondary button owns the zoom-to-rectangle drag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PointerMods {
+    /// Control or Command is held during this frame.
+    pub ctrl: bool,
+    /// The secondary (right) button went down on this frame.
+    pub secondary_pressed: bool,
+    /// The secondary button is held during this frame.
+    pub secondary_down: bool,
+    /// The secondary button went up on this frame.
+    pub secondary_released: bool,
+}
+
 impl Rect {
     pub const fn new(x: u16, y: u16, width: u16, height: u16) -> Self {
         Self {
@@ -1055,6 +1079,20 @@ pub struct App {
     /// and wherever the graph camera is reset, so a stale marquee can never
     /// outlive the view it was drawn over.
     pub minimap_drag: Option<(f32, f32, f32, f32)>,
+    /// Live zoom-to-rectangle drag on the graph canvas, as window-space corners
+    /// `(ax, ay, cx, cy)`.
+    ///
+    /// The right button anchors it on the press frame (ignored when the press
+    /// lands on the minimap panel, which owns its own gestures), each frame
+    /// extends the far corner, and the release fits the camera to the world rect
+    /// under it through the same `fit_to_world_with_nodes` path the minimap
+    /// region zoom and `Shift+Z` use. Cleared on release, on graph close and
+    /// wherever the camera is reset, so a stale rectangle never outlives the
+    /// view it was drawn over.
+    pub graph_zoom_rect: Option<(f32, f32, f32, f32)>,
+    /// This frame's pointer modifiers and secondary-button edges, written by the
+    /// window loop from egui's input before the handler runs (`PointerMods`).
+    pub pointer_mods: PointerMods,
     /// Full geometry of the embedded source pane published by the renderer
     /// each frame while the viewer is open. Used to route bare source-pane
     /// clicks to `ViewerFocus::Source` without side effects.
@@ -1438,6 +1476,8 @@ impl App {
             graph_minimap_panel_egui: None,
             graph_minimap_transform: None,
             minimap_drag: None,
+            graph_zoom_rect: None,
+            pointer_mods: PointerMods::default(),
             source_pane_rect: None,
             scale_factor: 1.0,
             events: EventBus::default(),
@@ -2408,6 +2448,7 @@ impl App {
                 self.hovered_graph_node = None;
                 self.hovered_group = None;
                 self.minimap_drag = None;
+                self.graph_zoom_rect = None;
             }
             ViewType::Optimizer => self.drop_optimizer_state(),
             ViewType::Physical | ViewType::SourceViewer => {}
@@ -4464,6 +4505,7 @@ impl App {
         self.invalidate_grouped_view();
         self.graph_drag = None;
         self.minimap_drag = None;
+        self.graph_zoom_rect = None;
         self.hovered_graph_node = None;
         self.hovered_group = None;
         // Task 2.3: a newly opened (or re-solved) graph re-fits its camera. The
@@ -4567,6 +4609,7 @@ impl App {
         self.hovered_graph_node = None;
         self.hovered_group = None;
         self.minimap_drag = None;
+        self.graph_zoom_rect = None;
         // The committed selection is presentation state of the surface that just
         // went away (graph-view-aspect-and-zoom 2.0); `selected_circuit` survives.
         self.graph_selection.clear();
@@ -4598,6 +4641,7 @@ impl App {
         self.graph_drag = None;
         // A marquee in flight names corners of the graph that is going away.
         self.minimap_drag = None;
+        self.graph_zoom_rect = None;
         // Rebuilds (tension/pin/select/processing) stay instant: no settle is
         // started and any running one is dropped.
         self.graph_settle = None;
@@ -4932,6 +4976,7 @@ impl App {
         self.graph_positions.clear();
         self.graph_drag = None;
         self.minimap_drag = None;
+        self.graph_zoom_rect = None;
         self.hovered_graph_node = None;
         self.hovered_group = None;
         // The committed selection names nodes of the previous patch's graph.
