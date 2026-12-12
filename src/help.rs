@@ -160,6 +160,10 @@ pub fn keybindings(view: HelpView) -> Vec<(&'static str, &'static str)> {
             ("p", "pin/unpin node"),
             ("c", "center graph"),
             ("Shift+c", "fit and center graph"),
+            // graph-view-aspect-and-zoom 2.5/D4: `Shift+Z` frames the committed
+            // node selection (a silent no-op when empty); it is the selection
+            // framing, distinct from the whole-graph `Shift+c` fit beside it.
+            ("Shift+Z", "frame selected nodes"),
             ("e", "edit label"),
             ("d", "diff overlay"),
             ("U", "upload patch to DROID (confirm modal)"),
@@ -570,6 +574,27 @@ mod tests {
     }
 
     #[test]
+    fn keybindings_reflect_graph_selection_fit_key() {
+        // Change `graph-view-aspect-and-zoom` task 2.5 / D4: the graph table
+        // names the `Shift+Z` selection framing, and the neighbouring camera
+        // rows keep their exact wording (`h`, `a`, `+/-`, `Shift+c`, `Esc`).
+        let graph = keybindings(HelpView::Graph);
+        assert!(graph.contains(&("Shift+Z", "frame selected nodes")));
+        for row in [
+            ("h", "toggle column/force layout"),
+            ("a", "apply arrangement / cycle layouts"),
+            ("+/-", "camera zoom"),
+            ("Shift+c", "fit and center graph"),
+            ("Esc", "close graph"),
+        ] {
+            assert!(
+                graph.contains(&row),
+                "neighbouring graph entry {row:?} must stay unchanged"
+            );
+        }
+    }
+
+    #[test]
     fn keybindings_reflect_graph_arrange_key() {
         // Change `graph-arrange-cycle` task 2.2: the graph table documents
         // the `a` arrange key (apply + cycle) next to the `h` layout toggle.
@@ -626,6 +651,7 @@ mod tests {
         ("p", "pin/unpin node"),
         ("c", "center graph"),
         ("Shift+c", "fit and center graph"),
+        ("Shift+Z", "frame selected nodes"),
         ("e", "edit label"),
         ("d", "diff overlay"),
         ("h", "toggle column/force layout"),

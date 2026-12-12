@@ -148,6 +148,12 @@ pub struct WindowFrame {
     pub zoom: Option<(f32, (f32, f32))>,
     /// Active marquee selection over nodes (empty-background left drag).
     pub marquee: Option<MarqueeSelection>,
+    /// The committed node selection after this frame, as `SceneSpec::nodes`
+    /// indices (graph-view-aspect-and-zoom 2.0). `marquee` only exists on the
+    /// drag frame; this is the set the window retains between frames
+    /// ([`graph::next_selection`]), so the handler can resolve it to model ids on
+    /// every frame. Empty when nothing is selected.
+    pub selection: Vec<usize>,
 }
 
 /// A marquee (rubber-band) selection over the canvas: the pixel-space drag
@@ -401,9 +407,14 @@ impl GraphWindow {
         })
         .flatten()
         // Commit the frame's marquee state into the window-local selection so
-        // the highlight survives the drag (task 3.2).
-        .inspect(|frame| {
-            self.selected_nodes = graph::next_selection(frame, &self.selected_nodes);
+        // the highlight survives the drag (task 3.2), and publish the retained
+        // set so the handler can resolve it to model nodes
+        // (graph-view-aspect-and-zoom 2.0): `marquee` names the drag frame only,
+        // `selection` the set after every frame.
+        .map(|mut frame| {
+            self.selected_nodes = graph::next_selection(&frame, &self.selected_nodes);
+            frame.selection.clone_from(&self.selected_nodes);
+            frame
         })
     }
 }
@@ -1063,6 +1074,7 @@ fn window_frame_from_input(
         pan_delta,
         zoom,
         marquee: graph::frame_marquee(scene, i, sliders_panel),
+        selection: Vec::new(),
     }
 }
 

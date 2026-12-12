@@ -30,19 +30,19 @@ Every remaining task needs a worker.
   reconciliation paragraph names the exploration's date and the sentence that decided it, or
   states plainly that the exploration was still outstanding. <!-- agent: rusty-engineer.fast, depends_on: [], touches: [openspec/changes/graph-view-aspect-and-zoom/design.md] -->
 
-- [ ] 1.2 **Aspect parameter on the solver entry points.** Add the aspect input to
+- [x] 1.2 **Aspect parameter on the solver entry points.** Add the aspect input to
   `layout::solve`, `layout::solve_sections` and their seed helpers. `None` must reproduce
   today's output exactly. Verify: a test solves a representative fixture with `None` and
   asserts the positions equal a recorded literal taken before the change. <!-- agent: rusty-engineer.build, depends_on: [], touches: [src/layout.rs] -->
 
-- [ ] 1.3 **Derived sections row target.** Replace the fixed `SECTIONS_ROW_TARGET_W` consumer
+- [x] 1.3 **Derived sections row target.** Replace the fixed `SECTIONS_ROW_TARGET_W` consumer
   with a target derived from the aspect, keeping `4000.0` as the `None` fallback. Choose
   height-based or lane-count-based derivation against the 510-lane fixture's numbers and
   record the choice beside the constant. Verify: `fixtures/own_scale.ini` at the aspect
   recorded in `layout.rs:275-281` wraps in the same number of rows as today, asserted
   numerically. <!-- agent: rusty-engineer.build, depends_on: [1.2], touches: [src/layout.rs] -->
 
-- [ ] 1.4 **Wrapped-column seed for the layered (column) arrangement.** Wrap a layer that
+- [x] 1.4 **Wrapped-column seed for the layered (column) arrangement.** Wrap a layer that
   overflows the pane height into additional columns, preserving barycenter order and the
   left-to-right depth reading. Verify: a fixture whose nodes share few depths solves to a
   bounding box whose aspect falls inside the tolerance band for a wide pane and for a tall
@@ -54,13 +54,13 @@ Every remaining task needs a worker.
   receives `None` when no pane holds the graph, and the graph chain still has exactly one
   `pane_hit_rects` read serving both the camera fit and the solver. <!-- agent: rusty-engineer.build, depends_on: [1.2], touches: [src/app.rs] -->
 
-- [ ] 1.6 **Pinned anchors survive the axis and wrap change.** Verify: a section-reorder test
+- [x] 1.6 **Pinned anchors survive the axis and wrap change.** Verify: a section-reorder test
   pins a node and keeps its world position across `Column → Sections → Column`, with the other
   nodes still ordered. <!-- agent: horst-engineer.build, depends_on: [1.4], touches: [src/layout.rs] -->
 
 ## 2. Zoom to selection
 
-- [ ] 2.0 **Carry the committed selection into `App`.** The graph surface already retains the
+- [x] 2.0 **Carry the committed selection into `App`.** The graph surface already retains the
   marquee set through `next_selection`, but only the first node reaches the app
   (`commit_window_marquee`). Publish the retained set in `WindowFrame`, resolve it to
   `NodeId`s against the frame's scene, store it on `App`, and clear it on rebuild, patch load
@@ -75,21 +75,21 @@ Every remaining task needs a worker.
   pick the neighbour key and record why. Verify: the enumeration is written into `design.md`
   D5. <!-- agent: rusty-engineer.fast, depends_on: [], touches: [openspec/changes/graph-view-aspect-and-zoom/design.md] -->
 
-- [ ] 2.2 **Selection to world rect helper** in `app.rs`, derived from `node_world_sizes` plus
+- [x] 2.2 **Selection to world rect helper** in `app.rs`, derived from `node_world_sizes` plus
   the margin and clamped to the minimum span the minimap marquee already enforces. Verify: a
   unit test on a three-node selection asserts the rect, the margin, and the clamp at the
   floor. <!-- agent: rusty-engineer.build, depends_on: [2.0], touches: [src/app.rs] -->
 
-- [ ] 2.3 **Fit the camera through the existing world-rect path** (`fit_graph_camera` →
+- [x] 2.3 **Fit the camera through the existing world-rect path** (`fit_graph_camera` →
   `GraphCamera::fit_to_world_with_nodes`), the same helper the minimap region zoom uses. No
   animation. Verify: a handler-level test asserts the camera frames the selection rect for a
   fake pane, and that `Esc` afterwards restores the pre-action framing path. <!-- agent: rusty-engineer.build, depends_on: [2.1, 2.2], touches: [src/app.rs, src/handler.rs] -->
 
-- [ ] 2.4 **No-ops and non-interference.** Empty selection, graph pane without focus, and the
+- [x] 2.4 **No-ops and non-interference.** Empty selection, graph pane without focus, and the
   `h` / `a` / `+` / `-` bindings behave exactly as before once the key exists. Verify: one
   test per case, plus the existing binding tests still green. <!-- agent: rusty-engineer.fast, depends_on: [2.3], touches: [src/handler.rs, src/app.rs] -->
 
-- [ ] 2.5 **Help entry.** Add the binding to the help surface. Verify: the help test asserts
+- [x] 2.5 **Help entry.** Add the binding to the help surface. Verify: the help test asserts
   the new line and that the existing graph-pane entries are unchanged. <!-- agent: frontend-engineer, depends_on: [2.3], touches: [src/help.rs] -->
 
 ## 3. Gates and documentation

@@ -225,6 +225,15 @@ impl Default for SolveKnobs {
 
 /// Horizontal gap between topological-depth levels in the seed layout.
 const HORIZONTAL_SPACING: f32 = 80.0;
+/// Tolerance band around the pane aspect for the wrapped-column seed
+/// (`graph-view-aspect-and-zoom` task 1.4). The **consumer is
+/// [`layer_wrap_rows`]**: [`seed_positions`] leaves a layer unwrapped while the
+/// tallest-column seed's aspect is already within this factor of the pane's.
+/// When it does wrap, only a row count whose predicted aspect reaches the pane
+/// within this factor is a candidate, and the closest candidate wins.
+/// Quantising the decision to the band is what keeps a pane resize from
+/// oscillating the column count between neighbouring values.
+const LAYER_WRAP_ASPECT_BAND: f32 = 2.0;
 /// Vertical gap between nodes within one topological layer in the seed layout.
 const VERTICAL_SPACING: f32 = 120.0;
 
@@ -272,12 +281,27 @@ const _: () = assert!(NODE_WORLD_H < VERTICAL_SPACING);
 /// reserved for it.
 pub const SECTIONS_LANE_MAX_NODE_W: f32 = 240.0;
 
-/// Target row width in world units for the wrapped sections seed
-/// (sections-black-hole-solver 3.8). `sections_lanes` packs lanes left→right
-/// while they fit under this width and wraps to a new row otherwise. Chosen so
-/// a ~500-lane patch (e.g. `fixtures/own_scale.ini`, 510 lanes) wraps into a
-/// roughly square grid (measured 2732 × 2500, aspect 1.09) instead of the
-/// ~40:1 diagonal ribbon the old pitch seed produced.
+/// Fallback row width in world units for the wrapped sections seed when no
+/// graph pane is laid out (sections-black-hole-solver 3.8; `None` keeps this
+/// fixed target per `graph-view-aspect-and-zoom` D1). With a pane aspect the
+/// row target is derived in [`sections_row_target`] instead.
+///
+/// `sections_lanes` packs lanes left→right while they fit under the target and
+/// wraps to a new row otherwise. The constant was chosen so a ~500-lane patch
+/// (e.g. `fixtures/own_scale.ini`, 510 lanes) wraps into a roughly square grid
+/// (measured 2732 × 2500, i.e. aspect 2732 / 2500 ≈ 1.093) instead of the
+/// ~40:1 diagonal ribbon the old pitch seed produced. The derived target is
+/// checked against that measurement: at aspect 1.093 it must wrap the fixture
+/// into the same packed row count this fixed target does (18 rows today).
+///
+/// Derivation choice (task 1.3): **height-based**. The derived target is the
+/// width a grid of roughly `√lanes` rows wants for the grid's bounding box to
+/// take the pane's aspect, computed from the **summed lane heights** —
+/// `aspect · (Σ lane_h + lanes · SECTIONS_ROW_GAP) / √lanes`. A lane-count-only
+/// derivation loses because it cannot see how tall the lanes stack: two
+/// patches with the same lane count but different stack heights would get the
+/// same target, so a patch of multi-node lanes would wrap into a row too wide
+/// for its own height.
 pub const SECTIONS_ROW_TARGET_W: f32 = 4000.0;
 
 /// Horizontal gap between adjacent lanes inside one row, in world units.
@@ -336,8 +360,20 @@ pub const SOLVE_ITERATIONS: usize = 60;
 /// between drawn bodies. The pass is bounded and pairwise-greedy, not a packing
 /// algorithm, so it clears the layouts the solver produces whenever bodies are
 /// not piled into the same space — a dense pile can keep a residual.
-pub fn solve(graph: &Graph, pinned: &[usize], knobs: SolveKnobs) -> Vec<(f32, f32)> {
-    let mut positions = seed_positions(graph);
+///
+/// `aspect` is the live graph-pane aspect (width : height), or `None` when no
+/// pane is laid out (`graph-view-aspect-and-zoom` D1). It is consumed by the
+/// seed only — the caller fetches it from the one pane-rect source and passes
+/// it down, so this module stays pure. `None` keeps today's fixed
+/// [`SECTIONS_ROW_TARGET_W`] wrap target and today's seed output exactly, which
+/// is the pre-aspect regression baseline.
+pub fn solve(
+    graph: &Graph,
+    pinned: &[usize],
+    knobs: SolveKnobs,
+    aspect: Option<f32>,
+) -> Vec<(f32, f32)> {
+    let mut positions = seed_positions(graph, aspect);
     run_iterations(
         graph,
         &mut positions,
@@ -358,16 +394,31 @@ pub fn solve(graph: &Graph, pinned: &[usize], knobs: SolveKnobs) -> Vec<(f32, f3
 /// `section_k`, bound to [`SLICE_K`] and [`SECTION_HOLE_K`] by the caller before
 /// calling) plus the cable `tension` and the repulsion gain; pass
 /// [`SolveKnobs::default()`] for the tuned defaults.
-pub fn solve_sections(graph: &Graph, pinned: &[usize], knobs: SolveKnobs) -> Vec<(f32, f32)> {
-    let mut positions = seed_positions_sections(graph);
-    run_iterations_with_forces(
+///
+/// `aspect` is the live graph-pane aspect (width : height), or `None` when no
+/// pane is laid out (`graph-view-aspect-and-zoom` D1). It reaches the seed via
+/// [`seed_positions_sections`] and the relaxation's slice/hole targets through
+/// [`run_iterations_with_aspect`], which wrap the lanes at the same target;
+/// `None` keeps [`SECTIONS_ROW_TARGET_W`] and reproduces the pre-aspect output
+/// exactly.
+pub fn solve_sections(
+    graph: &Graph,
+    pinned: &[usize],
+    knobs: SolveKnobs,
+    aspect: Option<f32>,
+) -> Vec<(f32, f32)> {
+    let mut positions = seed_positions_sections(graph, aspect);
+    run_iterations_with_aspect(
         graph,
         &mut positions,
         SOLVE_ITERATIONS,
-        None,
-        pinned,
+        RunScope {
+            active: None,
+            pinned,
+        },
         LayoutMode::Sections,
         knobs,
+        aspect,
     );
     positions
 }
@@ -655,33 +706,132 @@ fn separate_overlaps_converging(
 /// [`crossing_minimized_orders`] sees identical layers and identical
 /// within-layer orders, and a graph whose depth values already form a
 /// contiguous `0..N-1` is seeded exactly as before (byte-identical).
-pub(crate) fn seed_positions(graph: &Graph) -> Vec<(f32, f32)> {
+///
+/// `aspect` is the live graph-pane aspect (width : height) or `None` when no
+/// pane is laid out (`graph-view-aspect-and-zoom` D1). When it is known and the
+/// pane is much wider than the tallest-column seed, a layer whose stack would
+/// overflow the pane's height is wrapped into further columns
+/// ([`layer_wrap_rows`]): the layer's barycenter order is chunked down each
+/// column and each further chunk starts a column to the right, so the
+/// left→right reading of topological depth is preserved while the seed's
+/// bounding box tracks the pane aspect. `None` (and any pane the natural seed
+/// already fits within [`LAYER_WRAP_ASPECT_BAND`]) keeps exactly one column per
+/// depth — the pre-aspect output, byte for byte.
+pub(crate) fn seed_positions(graph: &Graph, aspect: Option<f32>) -> Vec<(f32, f32)> {
     // Dense-normalized layered depth (raw depth is unbounded on cycles, see
     // above) with crossing-minimized within-layer order (barycenter sweeps,
     // deterministic). Dense normalization is an order-preserving bijection on
     // distinct depth values, so the crossing-minimization layers are unchanged.
     let depth = dense_columns(&topological_depth(graph));
     let order = crossing_minimized_orders(graph, &depth);
+    let layers = layer_sizes(&depth);
+    let rows = layer_wrap_rows(&layers, aspect);
+    let column_start = layer_column_starts(&layers, rows);
 
     graph
         .nodes
         .iter()
         .enumerate()
         .map(|(i, _)| {
-            let x = depth[i] as f32 * HORIZONTAL_SPACING;
-            let y = order[i] as f32 * VERTICAL_SPACING;
+            // `order[i]` is the node's rank within its layer; split that rank
+            // into a column chunk and a vertical slot. With no wrap (rows ≥
+            // every layer) `chunk` is always 0, so this reduces to `x = layer ·
+            // HORIZONTAL_SPACING`, the pre-aspect formula.
+            let rank = order[i];
+            let chunk = rank / rows;
+            let slot = rank % rows;
+            let x = (column_start[depth[i]] + chunk) as f32 * HORIZONTAL_SPACING;
+            let y = slot as f32 * VERTICAL_SPACING;
             (x, y)
         })
         .collect()
+}
+
+/// Node count per dense layer: entry `l` is the number of nodes whose
+/// dense-normalized depth is `l`. Parallel to the layer index `0..distinct
+/// depths`.
+fn layer_sizes(depth: &[usize]) -> Vec<usize> {
+    let count = depth.iter().copied().max().map_or(0, |m| m + 1);
+    let mut sizes = vec![0usize; count];
+    for &d in depth {
+        // Dense columns are contiguous `0..count`, so the index is in range.
+        sizes[d] += 1;
+    }
+    sizes
+}
+
+/// Nodes per column in the wrapped layered seed ([`seed_positions`]).
+///
+/// `natural` (one column per layer) is returned whenever no pane aspect is
+/// known or whenever the pane is not at least [`LAYER_WRAP_ASPECT_BAND`] wider
+/// than the natural seed. Otherwise the returned count is the one whose
+/// predicted grid aspect is closest (in log space) to the pane's, among the
+/// wraps that reach `aspect / LAYER_WRAP_ASPECT_BAND`. Ties keep the larger
+/// row count, i.e. the fewer extra columns.
+///
+/// The band is the oscillation guard: a wrap is only taken when it clearly
+/// improves the fit, so a resize that stays inside the band cannot flip the
+/// column count.
+fn layer_wrap_rows(layers: &[usize], aspect: Option<f32>) -> usize {
+    let natural = layers.iter().copied().max().unwrap_or(1).max(1);
+    let Some(a) = aspect.filter(|a| a.is_finite() && *a > 0.0) else {
+        return natural;
+    };
+    if a <= layer_grid_aspect(layers, natural) * LAYER_WRAP_ASPECT_BAND {
+        return natural;
+    }
+    let mut best = natural;
+    let mut best_err = f32::INFINITY;
+    for rows in (1..natural).rev() {
+        let predicted = layer_grid_aspect(layers, rows);
+        if predicted * LAYER_WRAP_ASPECT_BAND < a {
+            // Still narrower than the band; a smaller row count only gets
+            // wider, so keep scanning.
+            continue;
+        }
+        let err = (predicted / a).ln().abs();
+        if err < best_err {
+            best_err = err;
+            best = rows;
+        }
+    }
+    best
+}
+
+/// Bounding-box aspect (width : height) the layered seed would have with
+/// `rows` nodes per column: width spans the columns' spacing gaps, height the
+/// `rows` slots. A single gap (or a single slot) is credited as one spacing
+/// unit so the ratio stays finite and monotone while the wrap search reads it.
+fn layer_grid_aspect(layers: &[usize], rows: usize) -> f32 {
+    let rows = rows.max(1);
+    let columns: usize = layers.iter().map(|&n| n.div_ceil(rows)).sum();
+    let width = columns.saturating_sub(1).max(1) as f32 * HORIZONTAL_SPACING;
+    let height = (rows - 1).max(1) as f32 * VERTICAL_SPACING;
+    width / height
+}
+
+/// First column index of each layer in the wrapped layered seed: a layer takes
+/// as many columns as `ceil(nodes / rows)`, and layers follow each other in
+/// depth order, so every node of a layer stays left of every node of the next.
+fn layer_column_starts(layers: &[usize], rows: usize) -> Vec<usize> {
+    let rows = rows.max(1);
+    let mut starts = Vec::with_capacity(layers.len());
+    let mut next = 0usize;
+    for &n in layers {
+        starts.push(next);
+        next += n.div_ceil(rows);
+    }
+    starts
 }
 
 /// Wrapped-lane geometry for sections mode (sections-black-hole-solver 3.8).
 ///
 /// A *lane* is one patch-order slice: circuits chain in patch order, controller
 /// and input-jack nodes share the fixed left outer lane, output jacks the fixed
-/// right outer lane (see `slice_index`). Lanes are packed left→right into rows
-/// of at most [`SECTIONS_ROW_TARGET_W`], so a 500-lane patch reads roughly
-/// square instead of as a long diagonal ribbon.
+/// right outer lane (see `slice_index`). Lanes are packed left→right under a row
+/// width target — [`sections_row_target`] derives it from the pane aspect, or
+/// [`SECTIONS_ROW_TARGET_W`] when no pane is laid out — so a 500-lane patch
+/// reads roughly square instead of as a long diagonal ribbon.
 struct SectionsLanes {
     /// Lane index per node, parallel to `graph.nodes`.
     lane: Vec<usize>,
@@ -738,14 +888,57 @@ struct SectionsSeed {
 /// width [`SECTIONS_LANE_MIN_W`], so lane order always equals patch order.
 ///
 /// Packing walks lanes in ascending index order, accumulating `row_x`: a lane
-/// starts a new row when placing it would push `row_x + lane_w` past
-/// [`SECTIONS_ROW_TARGET_W`] *and* the row already holds a lane. `row_h` is the
-/// tallest lane stack in the row, so rows never overlap vertically and each
-/// lane's `row` index is recorded for the per-row anchors.
+/// starts a new row when placing it would push `row_x + lane_w` past the row
+/// target *and* the row already holds a lane. `row_h` is the tallest lane stack
+/// in the row, so rows never overlap vertically and each lane's `row` index is
+/// recorded for the per-row anchors.
 ///
-/// Deterministic: lane order, lane widths, and the packing walk are pure
-/// functions of the graph — no RNG, no hash iteration order.
-fn sections_lanes(graph: &Graph) -> SectionsLanes {
+/// Deterministic: lane order, lane widths, the aspect-derived target, and the
+/// packing walk are pure functions of the graph and the aspect — no RNG, no
+/// hash iteration order.
+fn sections_lanes(graph: &Graph, aspect: Option<f32>) -> SectionsLanes {
+    let (lane, lane_w, lane_h) = sections_lane_extents(graph);
+    let lane_count = lane_w.len();
+    let row_target = sections_row_target(aspect, &lane_h);
+
+    // Pack the lanes into rows, in ascending lane order.
+    let mut slot = vec![(0.0f32, 0.0f32); lane_count];
+    let mut row = vec![0usize; lane_count];
+    let (mut row_x, mut row_y, mut row_h) = (0.0f32, 0.0f32, 0.0f32);
+    let mut row_index = 0usize;
+    let mut row_has_lane = false;
+    for s in 0..lane_count {
+        let w = if lane_w[s] > 0.0 {
+            lane_w[s]
+        } else {
+            SECTIONS_LANE_MIN_W
+        };
+        let h = if lane_h[s] > 0.0 {
+            lane_h[s]
+        } else {
+            SECTIONS_LANE_MIN_W
+        };
+        if row_has_lane && row_x + w > row_target {
+            row_y += row_h + SECTIONS_ROW_GAP;
+            row_x = 0.0;
+            row_h = 0.0;
+            row_index += 1;
+        }
+        slot[s] = (row_x, row_y);
+        row[s] = row_index;
+        row_x += w + SECTIONS_LANE_GAP;
+        row_h = row_h.max(h);
+        row_has_lane = true;
+    }
+
+    SectionsLanes { lane, slot, row }
+}
+
+/// Lane assignment plus per-lane extents for the sections seed: the clamped
+/// lane index per node and, per lane, its capped width and full stacked height.
+/// Shared by the packing walk ([`sections_lanes`]) and the aspect-derived row
+/// target ([`sections_row_target`]) so both read the same geometry.
+fn sections_lane_extents(graph: &Graph) -> (Vec<usize>, Vec<f32>, Vec<f32>) {
     let mut lane = slice_index(graph);
 
     // Defence in depth against a pathological `section_index` from a corrupt or
@@ -785,37 +978,29 @@ fn sections_lanes(graph: &Graph) -> SectionsLanes {
         }
     }
 
-    // Pack the lanes into rows, in ascending lane order.
-    let mut slot = vec![(0.0f32, 0.0f32); lane_count];
-    let mut row = vec![0usize; lane_count];
-    let (mut row_x, mut row_y, mut row_h) = (0.0f32, 0.0f32, 0.0f32);
-    let mut row_index = 0usize;
-    let mut row_has_lane = false;
-    for s in 0..lane_count {
-        let w = if lane_w[s] > 0.0 {
-            lane_w[s]
-        } else {
-            SECTIONS_LANE_MIN_W
-        };
-        let h = if lane_h[s] > 0.0 {
-            lane_h[s]
-        } else {
-            SECTIONS_LANE_MIN_W
-        };
-        if row_has_lane && row_x + w > SECTIONS_ROW_TARGET_W {
-            row_y += row_h + SECTIONS_ROW_GAP;
-            row_x = 0.0;
-            row_h = 0.0;
-            row_index += 1;
-        }
-        slot[s] = (row_x, row_y);
-        row[s] = row_index;
-        row_x += w + SECTIONS_LANE_GAP;
-        row_h = row_h.max(h);
-        row_has_lane = true;
-    }
+    (lane, lane_w, lane_h)
+}
 
-    SectionsLanes { lane, slot, row }
+/// Row width target for the packing walk, derived from the pane aspect
+/// (`graph-view-aspect-and-zoom` task 1.3).
+///
+/// `None` (or a non-finite / non-positive aspect) keeps the fixed
+/// [`SECTIONS_ROW_TARGET_W`] — the pre-aspect baseline. Otherwise the target is
+/// the width a grid of roughly `√lanes` rows needs for its bounding box to take
+/// the pane aspect: `aspect · (Σ lane_h + lanes · SECTIONS_ROW_GAP) / √lanes`.
+/// The summed lane heights are the patch's vertical budget; see the derivation
+/// note on [`SECTIONS_ROW_TARGET_W`]. Empty lanes are credited the packer's
+/// floor so the sum matches the packing walk.
+fn sections_row_target(aspect: Option<f32>, lane_h: &[f32]) -> f32 {
+    let count = lane_h.len() as f32;
+    let Some(a) = aspect.filter(|a| a.is_finite() && *a > 0.0) else {
+        return SECTIONS_ROW_TARGET_W;
+    };
+    if count <= 0.0 {
+        return SECTIONS_ROW_TARGET_W;
+    }
+    let stacked: f32 = lane_h.iter().map(|&h| h.max(SECTIONS_LANE_MIN_W)).sum();
+    a * (stacked + count * SECTIONS_ROW_GAP) / count.sqrt()
 }
 
 /// Sections-mode seed: lane geometry plus each node's own stacked target
@@ -830,10 +1015,11 @@ fn sections_lanes(graph: &Graph) -> SectionsLanes {
 /// ```
 ///
 /// Narrower nodes sit left in their lane; multi-node lanes stack downward at the
-/// full `VERTICAL_SPACING` pitch. Deterministic: no RNG, no hash iteration
-/// order.
-fn sections_seed(graph: &Graph) -> SectionsSeed {
-    let lanes = sections_lanes(graph);
+/// full `VERTICAL_SPACING` pitch. `aspect` selects the row width target the
+/// lanes are packed under ([`sections_row_target`]); `None` keeps the fixed
+/// pre-aspect target. Deterministic: no RNG, no hash iteration order.
+fn sections_seed(graph: &Graph, aspect: Option<f32>) -> SectionsSeed {
+    let lanes = sections_lanes(graph, aspect);
 
     // Rank within the lane = number of earlier nodes (graph order) sharing it.
     let mut rank = vec![0usize; graph.nodes.len()];
@@ -938,8 +1124,13 @@ fn section_hole_anchors_lanes(graph: &Graph, seed: &SectionsSeed) -> Vec<Option<
 /// is bounded by the distinct-layer count in the same way.
 ///
 /// Deterministic: no RNG, no hash iteration order.
-pub(crate) fn seed_positions_sections(graph: &Graph) -> Vec<(f32, f32)> {
-    sections_seed(graph).targets
+///
+/// `aspect` is the live graph-pane aspect (width : height) or `None` when no
+/// pane is laid out. It selects the derived row target ([`sections_row_target`],
+/// `graph-view-aspect-and-zoom` task 1.3); `None` keeps
+/// [`SECTIONS_ROW_TARGET_W`] and reproduces the pre-aspect seed exactly.
+pub(crate) fn seed_positions_sections(graph: &Graph, aspect: Option<f32>) -> Vec<(f32, f32)> {
+    sections_seed(graph, aspect).targets
 }
 
 /// Longest-path topological depth via bounded Bellman-Ford relaxation, shared
@@ -1583,6 +1774,45 @@ pub(crate) fn run_iterations_with_forces(
     mode: LayoutMode,
     knobs: SolveKnobs,
 ) -> usize {
+    run_iterations_with_aspect(
+        graph,
+        positions,
+        max_iter,
+        RunScope { active, pinned },
+        mode,
+        knobs,
+        None,
+    )
+}
+
+/// Who may move in one iteration run: `active` limits the move set (a drag's
+/// neighbourhood) and `pinned` marks fixed anchors. Bundled only so the private
+/// aspect-carrying entry point below stays within clippy's argument budget; the
+/// public wrapper keeps them as separate arguments.
+#[derive(Clone, Copy)]
+struct RunScope<'a> {
+    active: Option<&'a [bool]>,
+    pinned: &'a [usize],
+}
+
+/// [`run_iterations_with_forces`] with the pane aspect threaded to the sections
+/// seed.
+///
+/// The sections solve seeds its positions from an aspect-derived lane wrap
+/// ([`seed_positions_sections`]); the slice and hole springs it relaxes under
+/// must target that same wrap, or the tether would pull the nodes back to a
+/// different grid. `None` is exactly the public wrapper's behaviour and the
+/// pre-aspect baseline.
+fn run_iterations_with_aspect(
+    graph: &Graph,
+    positions: &mut [(f32, f32)],
+    max_iter: usize,
+    scope: RunScope<'_>,
+    mode: LayoutMode,
+    knobs: SolveKnobs,
+    aspect: Option<f32>,
+) -> usize {
+    let RunScope { active, pinned } = scope;
     let n = graph.nodes.len();
     if n == 0 {
         return 0;
@@ -1619,7 +1849,7 @@ pub(crate) fn run_iterations_with_forces(
     // slice springs) and section-hole anchors in lane-slot space (computed once
     // — fixed black holes). Force mode has neither.
     let (node_targets, holes) = if mode == LayoutMode::Sections {
-        let seed = sections_seed(graph);
+        let seed = sections_seed(graph, aspect);
         let holes = section_hole_anchors_lanes(graph, &seed);
         (Some(seed.targets), Some(holes))
     } else {
@@ -2223,7 +2453,7 @@ mod tests {
     #[test]
     fn single_node_solves_to_finite_position() {
         let graph = make_graph(1, &[]);
-        let positions = solve(&graph, &[], SolveKnobs::default());
+        let positions = solve(&graph, &[], SolveKnobs::default(), None);
         assert_eq!(positions.len(), 1);
         assert_finite_and_bounded(&positions);
     }
@@ -2232,7 +2462,7 @@ mod tests {
     fn disconnected_graph_produces_finite_positions() {
         // Three independent components with no connecting edges.
         let graph = make_graph(6, &[(0, 1), (2, 3), (4, 5)]);
-        let positions = solve(&graph, &[], SolveKnobs::default());
+        let positions = solve(&graph, &[], SolveKnobs::default(), None);
         assert_eq!(positions.len(), 6);
         assert_finite_and_bounded(&positions);
     }
@@ -2241,7 +2471,7 @@ mod tests {
     fn cyclic_graph_produces_finite_positions() {
         // A closed loop; topological depth is bounded by the solver.
         let graph = make_graph(4, &[(0, 1), (1, 2), (2, 3), (3, 0)]);
-        let positions = solve(&graph, &[], SolveKnobs::default());
+        let positions = solve(&graph, &[], SolveKnobs::default(), None);
         assert_eq!(positions.len(), 4);
         assert_finite_and_bounded(&positions);
     }
@@ -2254,7 +2484,7 @@ mod tests {
             edges.push((i, i + 1));
         }
         let graph = make_graph(600, &edges);
-        let positions = solve(&graph, &[], SolveKnobs::default());
+        let positions = solve(&graph, &[], SolveKnobs::default(), None);
         assert_eq!(positions.len(), 600);
         assert_finite_and_bounded(&positions);
     }
@@ -2267,8 +2497,8 @@ mod tests {
             edges.push((i, i + 1));
         }
         let graph = make_graph(50, &edges);
-        let a = solve(&graph, &[], SolveKnobs::default());
-        let b = solve(&graph, &[], SolveKnobs::default());
+        let a = solve(&graph, &[], SolveKnobs::default(), None);
+        let b = solve(&graph, &[], SolveKnobs::default(), None);
         assert_eq!(a, b);
     }
 
@@ -2277,8 +2507,8 @@ mod tests {
         // After a solve, re-solving the unchanged graph yields identical
         // frozen positions (no drift across queries).
         let graph = make_graph(40, &[(0, 1), (1, 2), (2, 3), (3, 4), (4, 0)]);
-        let first = solve(&graph, &[], SolveKnobs::default());
-        let second = solve(&graph, &[], SolveKnobs::default());
+        let first = solve(&graph, &[], SolveKnobs::default(), None);
+        let second = solve(&graph, &[], SolveKnobs::default(), None);
         assert_eq!(first, second);
     }
 
@@ -2298,6 +2528,7 @@ mod tests {
                 tension: TENSION_MIN,
                 ..Default::default()
             },
+            None,
         );
         let low_again = solve(
             &graph,
@@ -2306,6 +2537,7 @@ mod tests {
                 tension: TENSION_MIN,
                 ..Default::default()
             },
+            None,
         );
         assert_eq!(low, low_again, "same tension must reproduce the layout");
         let high = solve(
@@ -2315,6 +2547,7 @@ mod tests {
                 tension: TENSION_MAX,
                 ..Default::default()
             },
+            None,
         );
         assert_finite_and_bounded(&low);
         assert_finite_and_bounded(&high);
@@ -2353,6 +2586,7 @@ mod tests {
                     tension: t,
                     ..Default::default()
                 },
+                None,
             ));
             t += TENSION_STEP;
         }
@@ -2364,7 +2598,7 @@ mod tests {
             12,
             &[(0, 1), (1, 2), (2, 3), (4, 5), (6, 7), (8, 9), (10, 11)],
         );
-        let mut positions = solve(&graph, &[], SolveKnobs::default());
+        let mut positions = solve(&graph, &[], SolveKnobs::default(), None);
 
         // Teleport node 0 far away; distant nodes must stay put.
         let before = positions.clone();
@@ -2390,7 +2624,7 @@ mod tests {
     #[test]
     fn local_resettle_unknown_node_is_noop() {
         let graph = make_graph(3, &[(0, 1), (1, 2)]);
-        let mut positions = solve(&graph, &[], SolveKnobs::default());
+        let mut positions = solve(&graph, &[], SolveKnobs::default(), None);
         let before = positions.clone();
         let found = local_resettle(
             &graph,
@@ -2438,7 +2672,7 @@ mod tests {
             validation: vec![],
             ..Default::default()
         };
-        let positions = solve(&graph, &[], SolveKnobs::default());
+        let positions = solve(&graph, &[], SolveKnobs::default(), None);
         // Sinks sit right of sources: x grows with topological depth.
         assert!(positions[2].0 > positions[0].0 + HORIZONTAL_SPACING * 0.5);
         assert!(positions[2].0 > positions[1].0 + HORIZONTAL_SPACING * 0.5);
@@ -2478,7 +2712,7 @@ mod tests {
         // (layer 0 = [A, B], layer 1 = [C, D]) but not under the barycenter
         // order (layer 1 re-orders to [D, C]).
         let graph = crossed_layer_graph();
-        let positions = seed_positions(&graph);
+        let positions = seed_positions(&graph, None);
         let depth: Vec<usize> = positions
             .iter()
             .map(|(x, _)| (x / HORIZONTAL_SPACING).round() as usize)
@@ -2503,7 +2737,7 @@ mod tests {
         // Nodes at the same topological depth share the same x (aligned
         // column), and coordinates land exactly on the GRID_SNAP grid.
         let graph = make_graph(6, &[(0, 2), (1, 2), (2, 3), (3, 4), (3, 5)]);
-        let positions = seed_positions(&graph);
+        let positions = seed_positions(&graph, None);
         assert_eq!(positions[0].0, positions[1].0, "sources share a column");
         assert_eq!(positions[4].0, positions[5].0, "sinks share a column");
         for (x, y) in &positions {
@@ -2514,20 +2748,101 @@ mod tests {
         }
     }
 
+    /// The no-pane aspect (`None`) is the regression baseline of
+    /// `graph-view-aspect-and-zoom` D1: it must keep the fixed
+    /// [`SECTIONS_ROW_TARGET_W`] wrap target and the pre-aspect seed and solve
+    /// output exactly, so the literals below were recorded before the aspect
+    /// parameter existed. A changed seed or solver would move them.
+    #[test]
+    fn solve_with_no_aspect_reproduces_pre_aspect_positions() {
+        let graph = make_graph(6, &[(0, 2), (1, 2), (2, 3), (3, 4), (3, 5)]);
+        assert_eq!(
+            seed_positions(&graph, None),
+            vec![
+                (0.0, 0.0),
+                (0.0, 120.0),
+                (80.0, 0.0),
+                (160.0, 0.0),
+                (240.0, 0.0),
+                (240.0, 120.0),
+            ],
+            "force seed changed for aspect None"
+        );
+        assert_eq!(
+            solve(&graph, &[], SolveKnobs::default(), None),
+            vec![
+                (-0.885_771_8, -1.274_075),
+                (21.910_543, 91.414_345),
+                (77.210_21, 29.859_743),
+                (162.789_8, 29.859_74),
+                (240.885_77, -1.274_071_7),
+                (218.089_46, 91.414_33),
+            ],
+            "force solve changed for aspect None"
+        );
+    }
+
+    /// Sections path of the same no-pane baseline: the wrapped lanes still use
+    /// [`SECTIONS_ROW_TARGET_W`], so seed and solved positions stay the
+    /// pre-aspect output at `None`.
+    #[test]
+    fn solve_sections_with_no_aspect_reproduces_pre_aspect_positions() {
+        let nodes = vec![node("c0", 0), node("c1", 1), node("c2", 2), node("c3", 3)];
+        let edges = vec![
+            GraphEdge {
+                cable: "_C".to_string(),
+                source: nodes[0].id.clone(),
+                sink: nodes[1].id.clone(),
+            },
+            GraphEdge {
+                cable: "_C".to_string(),
+                source: nodes[1].id.clone(),
+                sink: nodes[2].id.clone(),
+            },
+            GraphEdge {
+                cable: "_C".to_string(),
+                source: nodes[2].id.clone(),
+                sink: nodes[3].id.clone(),
+            },
+        ];
+        let graph = Graph {
+            nodes,
+            edges,
+            clusters: vec![],
+            validation: vec![],
+            ..Default::default()
+        };
+        assert_eq!(
+            seed_positions_sections(&graph, None),
+            vec![(0.0, 0.0), (86.0, 0.0), (186.0, 0.0), (286.0, 0.0)],
+            "sections seed changed for aspect None"
+        );
+        assert_eq!(
+            solve_sections(&graph, &[], SolveKnobs::default(), None),
+            vec![
+                (7.029_312_6, 0.0),
+                (93.132_4, 0.0),
+                (184.288_45, 0.0),
+                (273.549_84, 0.0),
+            ],
+            "sections solve changed for aspect None"
+        );
+    }
+
     #[test]
     fn layered_seed_is_deterministic() {
         let graph = make_graph(
             20,
             &[(0, 1), (1, 2), (2, 3), (3, 4), (4, 0), (5, 6), (6, 7)],
         );
-        assert_eq!(seed_positions(&graph), seed_positions(&graph));
+        assert_eq!(seed_positions(&graph, None), seed_positions(&graph, None));
     }
 
     /// Number of iterations a full `solve` would run before freezing (energy
     /// threshold or cap). Lets tests assert convergence "within the cap"
     /// deterministically instead of timing the solver.
     fn solve_iteration_count(graph: &Graph) -> usize {
-        let mut positions = seed_positions(graph);
+        let mut positions = seed_positions(graph, None);
         run_iterations(
             graph,
             &mut positions,
@@ -2579,7 +2894,7 @@ mod tests {
         let count = solve_iteration_count(&graph);
         assert!(count <= SOLVE_ITERATIONS, "solve exceeded cap: {count}");
         assert!(count > 0);
-        assert_finite_and_bounded(&solve(&graph, &[], SolveKnobs::default()));
+        assert_finite_and_bounded(&solve(&graph, &[], SolveKnobs::default(), None));
     }
 
     #[test]
@@ -2598,7 +2913,7 @@ mod tests {
             "expected energy convergence below cap, took {count} (cap {SOLVE_ITERATIONS})"
         );
         assert!(count > 0);
-        assert_finite_and_bounded(&solve(&graph, &[], SolveKnobs::default()));
+        assert_finite_and_bounded(&solve(&graph, &[], SolveKnobs::default(), None));
     }
 
     #[test]
@@ -2622,11 +2937,11 @@ mod tests {
                 (11, 12),
             ],
         );
-        let baseline = solve(&graph, &[], SolveKnobs::default());
+        let baseline = solve(&graph, &[], SolveKnobs::default(), None);
         assert_finite_and_bounded(&baseline);
         for _ in 0..3 {
             assert_eq!(
-                solve(&graph, &[], SolveKnobs::default()),
+                solve(&graph, &[], SolveKnobs::default(), None),
                 baseline,
                 "positions drifted across a repeated query"
             );
@@ -2658,8 +2973,8 @@ mod tests {
                 (13, 14),
             ],
         );
-        let a = solve(&graph, &[], SolveKnobs::default());
-        let b = solve(&graph, &[], SolveKnobs::default());
+        let a = solve(&graph, &[], SolveKnobs::default(), None);
+        let b = solve(&graph, &[], SolveKnobs::default(), None);
         assert_eq!(a, b);
         assert_finite_and_bounded(&a);
     }
@@ -2669,7 +2984,7 @@ mod tests {
         // Determinism extends to the damped re-settle: the same move from the
         // same frozen layout must yield the same result (D9).
         let graph = make_graph(20, &[(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 0)]);
-        let baseline = solve(&graph, &[], SolveKnobs::default());
+        let baseline = solve(&graph, &[], SolveKnobs::default(), None);
 
         let mut a = baseline.clone();
         a[0] = (5000.0, 5000.0);
@@ -2730,7 +3045,7 @@ mod tests {
             "expected full solve to need more than {LOCAL_ITERATIONS} iters, got {full_count}"
         );
 
-        let mut positions = solve(&graph, &[], SolveKnobs::default());
+        let mut positions = solve(&graph, &[], SolveKnobs::default(), None);
         let resettle_count = resettle_iteration_count(
             &graph,
             &mut positions,
@@ -2764,7 +3079,7 @@ mod tests {
                 (12, 13),
             ],
         );
-        let baseline = solve(&graph, &[], SolveKnobs::default());
+        let baseline = solve(&graph, &[], SolveKnobs::default(), None);
         let mut positions = baseline.clone();
         positions[0] = (10000.0, 10000.0);
         let found = local_resettle(
@@ -2804,7 +3119,7 @@ mod tests {
             }
         }
         let graph = make_graph(60, &edges);
-        let positions = solve(&graph, &[], SolveKnobs::default());
+        let positions = solve(&graph, &[], SolveKnobs::default(), None);
         assert_finite_and_bounded(&positions);
         let (w, h) = positions_bbox(&positions);
         assert!(w > 1000.0, "layout underuses the canvas width: {w}");
@@ -2820,7 +3135,7 @@ mod tests {
         // attraction must dominate repulsion so the connected pair settles
         // nearer each other than any unconnected pairing.
         let graph = make_graph(4, &[(0, 1)]);
-        let positions = solve(&graph, &[], SolveKnobs::default());
+        let positions = solve(&graph, &[], SolveKnobs::default(), None);
         assert_finite_and_bounded(&positions);
         let connected = dist(positions[0], positions[1]);
         let unconnected = [
@@ -2861,7 +3176,7 @@ mod tests {
             validation: vec![],
             ..Default::default()
         };
-        let positions = solve(&graph, &[], SolveKnobs::default());
+        let positions = solve(&graph, &[], SolveKnobs::default(), None);
         assert_finite_and_bounded(&positions);
         let intra = [
             dist(positions[0], positions[1]),
@@ -2895,8 +3210,8 @@ mod tests {
         // Pinned indices are fixed anchors: they stay exactly at their seed
         // position while every other node still settles under the forces.
         let graph = make_graph(10, &[(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 0)]);
-        let seed = seed_positions(&graph);
-        let positions = solve(&graph, &[0, 3], SolveKnobs::default());
+        let seed = seed_positions(&graph, None);
+        let positions = solve(&graph, &[0, 3], SolveKnobs::default(), None);
         assert_finite_and_bounded(&positions);
         assert_eq!(positions[0], seed[0], "pinned node 0 moved");
         assert_eq!(positions[3], seed[3], "pinned node 3 moved");
@@ -2935,7 +3250,7 @@ mod tests {
                 (10, 11),
             ],
         );
-        let baseline = solve(&graph, &[], SolveKnobs::default());
+        let baseline = solve(&graph, &[], SolveKnobs::default(), None);
 
         // Case A: the moved node itself is pinned at its drop position.
         let mut a = baseline.clone();
@@ -2989,15 +3304,20 @@ mod tests {
                 (8, 9),
             ],
         );
-        let free = solve(&graph, &[], SolveKnobs::default());
+        let free = solve(&graph, &[], SolveKnobs::default(), None);
         assert_finite_and_bounded(&free);
         assert_eq!(
-            solve(&graph, &[], SolveKnobs::default()),
+            solve(&graph, &[], SolveKnobs::default(), None),
             free,
             "&[] must be deterministic"
         );
         assert_eq!(
-            solve(&graph, &[999, 1000, usize::MAX], SolveKnobs::default()),
+            solve(
+                &graph,
+                &[999, 1000, usize::MAX],
+                SolveKnobs::default(),
+                None
+            ),
             free,
             "out-of-range pins must be ignored"
         );
@@ -3018,7 +3338,7 @@ mod tests {
             "real patch solve took {count} iterations (budget {SOLVE_ITERATIONS})"
         );
         assert!(count > 0);
-        assert_finite_and_bounded(&solve(&graph, &[], SolveKnobs::default()));
+        assert_finite_and_bounded(&solve(&graph, &[], SolveKnobs::default(), None));
     }
 
     #[test]
@@ -3028,7 +3348,7 @@ mod tests {
         // responsive. Asserted via the iteration count, not wall-clock timing:
         // the re-settle is capped at LOCAL_ITERATIONS and deterministic.
         let graph = graph_from_fixture("fixtures/own_buttons.ini");
-        let mut positions = solve(&graph, &[], SolveKnobs::default());
+        let mut positions = solve(&graph, &[], SolveKnobs::default(), None);
         let moved = graph.nodes[0].id.clone();
         positions[0] = (positions[0].0 + 60.0, positions[0].1 + 40.0);
         let count = resettle_iteration_count(
@@ -3401,7 +3721,7 @@ mod tests {
         // member's seed target *is* its lane slot and the per-(group, row)
         // anchor collapses to the old single mean slot — the values below stay
         // the hand-derived hand-over from task 3.8.
-        let seed = sections_seed(&graph);
+        let seed = sections_seed(&graph, None);
         assert_eq!(
             seed.lanes.slot,
             vec![
@@ -3428,7 +3748,7 @@ mod tests {
         assert_eq!(anchors[7], None);
         assert_eq!(anchors[8], None);
 
-        let positions = solve_sections(&graph, &[], SolveKnobs::default());
+        let positions = solve_sections(&graph, &[], SolveKnobs::default(), None);
         assert_finite_and_bounded(&positions);
 
         // Cluster 0's circuit members settle around their anchor. Tolerance
@@ -3557,8 +3877,8 @@ mod tests {
             validation: vec![],
             ..Default::default()
         };
-        let a = solve_sections(&graph, &[], SolveKnobs::default());
-        let b = solve_sections(&graph, &[], SolveKnobs::default());
+        let a = solve_sections(&graph, &[], SolveKnobs::default(), None);
+        let b = solve_sections(&graph, &[], SolveKnobs::default(), None);
         assert_eq!(a, b, "sections mode must be deterministic");
         assert_finite_and_bounded(&a);
     }
@@ -3606,10 +3926,10 @@ mod tests {
             ..Default::default()
         };
 
-        let positions = solve_sections(&graph, &[], SolveKnobs::default());
+        let positions = solve_sections(&graph, &[], SolveKnobs::default(), None);
         assert_finite_and_bounded(&positions);
         assert_eq!(
-            sections_lanes(&graph).slot,
+            sections_lanes(&graph, None).slot,
             vec![
                 (0.0, 0.0),
                 (86.0, 0.0),
@@ -3672,7 +3992,7 @@ mod tests {
         // The anchor the solver actually uses: the mean seed target of the
         // members. Every node here is alone in its lane and every lane is in row
         // 0, so the per-(group, row) anchor is again the members' mean slot.
-        let seed = sections_seed(&graph);
+        let seed = sections_seed(&graph, None);
         let anchors = section_hole_anchors_lanes(&graph, &seed);
         let anchor_x = anchors[0].expect("cluster member is anchored").0;
         assert_eq!(anchor_x, (0.0 + 152.0 + 304.0 + 456.0) / 4.0);
@@ -3697,6 +4017,7 @@ mod tests {
                 section_k: low_section_k,
                 ..Default::default()
             },
+            None,
         );
         let high = solve_sections(
             &graph,
@@ -3705,6 +4026,7 @@ mod tests {
                 section_k: high_section_k,
                 ..Default::default()
             },
+            None,
         );
         assert_finite_and_bounded(&low);
         assert_finite_and_bounded(&high);
@@ -3748,6 +4070,7 @@ mod tests {
                 section_k: low_section_k,
                 ..Default::default()
             },
+            None,
         );
         let high_again = solve_sections(
             &graph,
@@ -3756,6 +4079,7 @@ mod tests {
                 section_k: high_section_k,
                 ..Default::default()
             },
+            None,
         );
         assert_eq!(low, low_again, "low section_k solve must be deterministic");
         assert_eq!(
@@ -4589,7 +4913,7 @@ mod tests {
         // from that arithmetic rather than from the solver's `sections_lanes`.
         let graph = make_graph(4, &[]);
         assert!(graph.clusters.is_empty(), "fixture must have no clusters");
-        let positions = solve_sections(&graph, &[], SolveKnobs::default());
+        let positions = solve_sections(&graph, &[], SolveKnobs::default(), None);
         assert_finite_and_bounded(&positions);
 
         let lane_w = estimated_widths(&graph)[0].min(SECTIONS_LANE_MAX_NODE_W);
@@ -4671,12 +4995,12 @@ mod tests {
         };
         assert_eq!(slice_index(&graph), vec![0, 1, 2, 0, 0, 3]);
         assert_eq!(
-            sections_lanes(&graph).slot,
+            sections_lanes(&graph, None).slot,
             vec![(0.0, 0.0), (88.0, 0.0), (160.0, 0.0), (232.0, 0.0)],
             "lane slots must track the hand-derived width-aware geometry"
         );
 
-        let positions = solve_sections(&graph, &[], SolveKnobs::default());
+        let positions = solve_sections(&graph, &[], SolveKnobs::default(), None);
         assert_finite_and_bounded(&positions);
 
         // Tolerance: SECTIONS_LANE_GAP / 4 = 10 world units (worst observed
@@ -4819,8 +5143,8 @@ mod tests {
                 "{chars}-char fixture must require {expected_required}"
             );
 
-            let sections = solve_sections(&graph, &[], SolveKnobs::default());
-            let force = solve(&graph, &[], SolveKnobs::default());
+            let sections = solve_sections(&graph, &[], SolveKnobs::default(), None);
+            let force = solve(&graph, &[], SolveKnobs::default(), None);
             assert_finite_and_bounded(&sections);
             assert_finite_and_bounded(&force);
 
@@ -4874,11 +5198,11 @@ mod tests {
             section_range: 1..3,
         }];
         let sizes = node_world_sizes(&graph);
-        let first = solve(&graph, &[], SolveKnobs::default());
+        let first = solve(&graph, &[], SolveKnobs::default(), None);
         assert_finite_and_bounded(&first);
         assert_eq!(
             first,
-            solve(&graph, &[], SolveKnobs::default()),
+            solve(&graph, &[], SolveKnobs::default(), None),
             "same graph + same knob tuple must reproduce the force-mode positions"
         );
         assert_pairs_clear(&sizes, &first, 0.0, "force-mode solve");
@@ -4888,7 +5212,7 @@ mod tests {
         // whole graph and nothing is pinned, so every body is movable and the
         // non-overlap assertion is the whole-set one, not a neighbourhood.
         let dragged = |shift: (f32, f32)| {
-            let mut positions = seed_positions(&graph);
+            let mut positions = seed_positions(&graph, None);
             positions[3].0 += shift.0;
             positions[3].1 += shift.1;
             let moved = graph.nodes[3].id.clone();
@@ -4919,12 +5243,12 @@ mod tests {
         // so sections mode must yield no positions rather than panicking.
         let empty = Graph::default();
         assert!(
-            solve_sections(&empty, &[], SolveKnobs::default()).is_empty(),
+            solve_sections(&empty, &[], SolveKnobs::default(), None).is_empty(),
             "empty graph must produce no positions"
         );
         // Single node: exactly one finite, bounded position.
         let single = make_graph(1, &[]);
-        let positions = solve_sections(&single, &[], SolveKnobs::default());
+        let positions = solve_sections(&single, &[], SolveKnobs::default(), None);
         assert_eq!(positions.len(), 1);
         assert_finite_and_bounded(&positions);
     }
@@ -5023,7 +5347,7 @@ mod tests {
         let layers = distinct_layer_count(&graph);
         assert!(layers > 1, "scale fixture must have several layers");
 
-        let seed = seed_positions(&graph);
+        let seed = seed_positions(&graph, None);
         for (x, y) in &seed {
             assert!(x.is_finite() && y.is_finite(), "non-finite seed ({x}, {y})");
         }
@@ -5036,7 +5360,7 @@ mod tests {
              the raw-depth seed measures 19,622,480 here"
         );
 
-        let positions = solve(&graph, &[], SolveKnobs::default());
+        let positions = solve(&graph, &[], SolveKnobs::default(), None);
         assert_eq!(positions.len(), n);
         for (x, y) in &positions {
             assert!(
@@ -5083,7 +5407,7 @@ mod tests {
         let n = graph.nodes.len();
         assert!(n > 400, "scale fixture should be large, got {n} nodes");
 
-        let positions = solve_sections(&graph, &[], SolveKnobs::default());
+        let positions = solve_sections(&graph, &[], SolveKnobs::default(), None);
         assert_eq!(positions.len(), n);
         for (x, y) in &positions {
             assert!(
@@ -5097,7 +5421,7 @@ mod tests {
         // fixture (positive = overlapping). Falsified by the 3.9 row-height fix:
         // sizing a row from NODE_WORLD_H alone instead of the lane's *full stack*
         // lets a stacked lane overflow into the next row and puts this at +40.00.
-        let seed = sections_seed(&graph);
+        let seed = sections_seed(&graph, None);
         let sizes = node_world_sizes(&graph);
         let seed_penetration = worst_penetration(&sizes, &seed.targets);
         assert!(
@@ -5106,7 +5430,7 @@ mod tests {
         );
 
         // Lane geometry, from the helper the solver itself uses.
-        let lanes = sections_lanes(&graph);
+        let lanes = sections_lanes(&graph, None);
         let lane_count = lanes.slot.len();
         assert!(
             lane_count > 400,
@@ -5213,7 +5537,7 @@ mod tests {
         // the sections bound, hence the inverted guard this replaces ("force mode
         // still explodes") is no longer the true claim. Asserted instead: the
         // force seed obeys the layer-proportional bound.
-        let force_seed = seed_positions(&graph);
+        let force_seed = seed_positions(&graph, None);
         let (force_seed_width, _) = positions_bbox(&force_seed);
         let force_seed_bound = (distinct_layer_count(&graph) - 1) as f32 * HORIZONTAL_SPACING * 1.5;
         assert!(
@@ -5247,12 +5571,12 @@ mod tests {
         // Lane 1 starts one capped lane plus one lane gap to the right, not one
         // uncapped node width (536) to the right.
         let second_slot_x = SECTIONS_LANE_MAX_NODE_W + SECTIONS_LANE_GAP;
-        let lanes = sections_lanes(&graph);
+        let lanes = sections_lanes(&graph, None);
         assert_eq!(lanes.slot, vec![(0.0, 0.0), (second_slot_x, 0.0)]);
         // The seed the solver starts from sits on those slots (both nodes are the
         // only member of their lane, so both are at their lane's top edge).
         assert_eq!(
-            seed_positions_sections(&graph),
+            seed_positions_sections(&graph, None),
             vec![(0.0, 0.0), (second_slot_x, 0.0)]
         );
     }
@@ -5293,7 +5617,7 @@ mod tests {
             "and inside the cap, so lane width tracks the node exactly"
         );
 
-        let lanes = sections_lanes(&graph);
+        let lanes = sections_lanes(&graph, None);
         assert_eq!(lanes.lane, vec![0, 1, 2, 3, 4, 5], "one node per lane");
         // Slot pitch tracks width: 96 + 40, then 128 + 40, ...
         let expected: Vec<f32> = widths
@@ -5306,7 +5630,7 @@ mod tests {
             .collect();
         assert_eq!(lanes.slot.iter().map(|s| s.0).collect::<Vec<_>>(), expected);
 
-        let positions = solve_sections(&graph, &[], SolveKnobs::default());
+        let positions = solve_sections(&graph, &[], SolveKnobs::default(), None);
         assert_finite_and_bounded(&positions);
 
         // Non-overlap: two axis-aligned bodies are clear when separated on the x
@@ -5345,7 +5669,7 @@ mod tests {
             nodes: (0..20).map(|i| node(&"w".repeat(28), i)).collect(),
             ..Default::default()
         };
-        let lanes = sections_lanes(&graph);
+        let lanes = sections_lanes(&graph, None);
         assert_eq!(lanes.slot.len(), 20);
         let row_0 = &lanes.slot[..14];
         let row_1 = &lanes.slot[14..];
@@ -5374,7 +5698,7 @@ mod tests {
         // −30.60, row 1 at 190.60: 221.2 apart, well above SECTIONS_ROW_GAP = 80).
         // What the contract needs is that each row stays one band and the bands stay
         // ordered; the per-node x must stay on its lane slot.
-        let positions = solve_sections(&graph, &[], SolveKnobs::default());
+        let positions = solve_sections(&graph, &[], SolveKnobs::default(), None);
         assert_finite_and_bounded(&positions);
         let y_band = |ps: &[(f32, f32)]| {
             let lo = ps.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
@@ -5510,7 +5834,7 @@ mod tests {
         // across a row boundary; per-(group, row) anchors instead give each row
         // band its own anchor — (1960, 0) for row 0 and (280, 400) for row 1.
         let graph = wrapped_stack_graph();
-        let seed = sections_seed(&graph);
+        let seed = sections_seed(&graph, None);
 
         // Seed geometry, hand-derived above.
         assert_eq!(
@@ -5541,7 +5865,7 @@ mod tests {
             "a three-node lane stacks at the full 120 pitch"
         );
 
-        let positions = solve_sections(&graph, &[], SolveKnobs::default());
+        let positions = solve_sections(&graph, &[], SolveKnobs::default(), None);
         assert_finite_and_bounded(&positions);
 
         // Defect A: the stack can no longer collapse below the pitch its lane
@@ -5618,7 +5942,7 @@ mod tests {
         // Determinism survives the bounded pulls and the separation pass.
         assert_eq!(
             positions,
-            solve_sections(&graph, &[], SolveKnobs::default()),
+            solve_sections(&graph, &[], SolveKnobs::default(), None),
             "the bounded sections solve must be deterministic"
         );
     }
@@ -5750,7 +6074,7 @@ mod tests {
             let graph = graph_from_fixture(name);
             assert!(!graph.nodes.is_empty(), "{name}: fixture graph is empty");
             let sizes = node_world_sizes(&graph);
-            let positions = solve(&graph, &[], SolveKnobs::default());
+            let positions = solve(&graph, &[], SolveKnobs::default(), None);
             assert_finite_and_bounded(&positions);
             assert_pairs_clear(&sizes, &positions, 0.0, name);
             checked += 1;
@@ -5764,7 +6088,7 @@ mod tests {
         if Path::new(FORCE_NONOVERLAP_OPTIONAL_FIXTURE).exists() {
             let graph = graph_from_fixture(FORCE_NONOVERLAP_OPTIONAL_FIXTURE);
             let sizes = node_world_sizes(&graph);
-            let positions = solve(&graph, &[], SolveKnobs::default());
+            let positions = solve(&graph, &[], SolveKnobs::default(), None);
             assert_finite_and_bounded(&positions);
             assert_pairs_clear(&sizes, &positions, 0.0, FORCE_NONOVERLAP_OPTIONAL_FIXTURE);
         }
@@ -5789,7 +6113,7 @@ mod tests {
             }
             let graph = graph_from_fixture(name);
             let sizes = node_world_sizes(&graph);
-            let mut positions = solve(&graph, &[], SolveKnobs::default());
+            let mut positions = solve(&graph, &[], SolveKnobs::default(), None);
 
             let (a, b) = closest_node_pair(&positions);
             let (moved, target) = if sizes[a].0 >= sizes[b].0 {
@@ -5946,11 +6270,11 @@ mod tests {
             cohesion: 0.004,
             ..SolveKnobs::default()
         };
-        let first = solve(&graph, &[], knobs);
+        let first = solve(&graph, &[], knobs, None);
         assert_finite_and_bounded(&first);
         assert_eq!(
             first,
-            solve(&graph, &[], knobs),
+            solve(&graph, &[], knobs, None),
             "identical knob tuples must reproduce identical positions"
         );
     }
@@ -5968,7 +6292,7 @@ mod tests {
             cohesion: 0.004,
             ..SolveKnobs::default()
         };
-        let baseline = solve(&graph, &[], base);
+        let baseline = solve(&graph, &[], base, None);
         for (label, knobs) in [
             (
                 "tension",
@@ -5992,7 +6316,7 @@ mod tests {
                 },
             ),
         ] {
-            let changed = solve(&graph, &[], knobs);
+            let changed = solve(&graph, &[], knobs, None);
             assert_ne!(baseline, changed, "changing {label} must change the layout");
         }
     }
@@ -6015,6 +6339,7 @@ mod tests {
                     repulsion,
                     ..SolveKnobs::default()
                 },
+                None,
             );
             assert_finite_and_bounded(&positions);
             mean_pairwise_distance(&positions, &sinks)
@@ -6050,6 +6375,7 @@ mod tests {
                     cohesion,
                     ..SolveKnobs::default()
                 },
+                None,
             );
             assert_finite_and_bounded(&positions);
             mean_distance_to_centroid(&positions, &members)
@@ -6072,6 +6398,201 @@ mod tests {
             "the default cohesion must tighten the group measurably: {} !< {}",
             ladder[3],
             ladder[0] * 0.8
+        );
+    }
+
+    /// `graph-view-aspect-and-zoom` 1.3: the fixed row target was measured on
+    /// `fixtures/own_scale.ini` reading roughly square at 2732 × 2500, i.e.
+    /// aspect 2732 / 2500 ≈ 1.093. At that aspect the aspect-derived target must
+    /// wrap the fixture into exactly the same number of rows as the fixed
+    /// target, so a live pane at the recorded aspect keeps today's arrangement.
+    #[test]
+    fn sections_row_target_keeps_the_measured_wrap_count_at_the_recorded_aspect() {
+        let graph = graph_from_fixture("fixtures/own_scale.ini");
+        let recorded_aspect = 2732.0 / 2500.0;
+        let rows_fixed = sections_lanes(&graph, None).row_count();
+        let rows_derived = sections_lanes(&graph, Some(recorded_aspect)).row_count();
+        assert_eq!(
+            rows_fixed, 18,
+            "the 510-lane fixture packs into 18 rows today"
+        );
+        assert_eq!(
+            rows_derived, rows_fixed,
+            "the derived target at the measured aspect {recorded_aspect} changed the wrap count"
+        );
+
+        // `None` is the pre-aspect baseline, and at the measured aspect the
+        // derived target sits in the same row as the fixed one it replaces.
+        let (_, _, lane_h) = sections_lane_extents(&graph);
+        assert_eq!(sections_row_target(None, &lane_h), SECTIONS_ROW_TARGET_W);
+        let target = sections_row_target(Some(recorded_aspect), &lane_h);
+        assert!(
+            (target / SECTIONS_ROW_TARGET_W - 1.0).abs() < 0.05,
+            "derived target {target} should sit within 5% of the fixed {SECTIONS_ROW_TARGET_W} \
+             at the aspect it was measured for"
+        );
+    }
+
+    /// `graph-view-aspect-and-zoom` 1.4: a patch whose nodes share few depths
+    /// seeds as one tall column with no pane. A wide pane wraps its deep layer
+    /// into extra columns; a tall pane leaves the seed alone. Both solved
+    /// bounding boxes stay inside [`LAYER_WRAP_ASPECT_BAND`] of the pane aspect.
+    #[test]
+    fn wrapped_layer_seed_tracks_a_wide_and_a_tall_pane() {
+        // Three depths: a 3-node spine plus twelve isolated nodes (all at depth
+        // 0), so the patch is one deep layer with a short tail and spans both
+        // axes — a bbox aspect is meaningful in both cases.
+        let graph = make_graph(15, &[(0, 1), (1, 2)]);
+        let tall_pane = 0.2f32;
+        let wide_pane = 4.0f32;
+
+        // Tall pane, natural column fits the pane's band: no wrap at all.
+        assert_eq!(
+            seed_positions(&graph, Some(tall_pane)),
+            seed_positions(&graph, None),
+            "a tall pane must keep the single-column seed"
+        );
+
+        // Wide pane: the deep layer splits into extra columns.
+        let wide_seed = seed_positions(&graph, Some(wide_pane));
+        let mut columns: Vec<f32> = wide_seed.iter().map(|(x, _)| *x).collect();
+        columns.sort_by(f32::total_cmp);
+        columns.dedup();
+        assert!(
+            columns.len() > 3,
+            "a wide pane must wrap the deep layer past its three depth columns, got {}",
+            columns.len()
+        );
+
+        let band = LAYER_WRAP_ASPECT_BAND;
+        for pane in [tall_pane, wide_pane] {
+            let solved = solve(&graph, &[], SolveKnobs::default(), Some(pane));
+            assert_finite_and_bounded(&solved);
+            let (width, height) = positions_bbox(&solved);
+            let aspect = width / height;
+            assert!(
+                aspect <= pane * band && aspect >= pane / band,
+                "solved bbox {width} x {height} has aspect {aspect}, outside the {band}× band \
+                 around the {pane} pane aspect"
+            );
+        }
+    }
+
+    /// `graph-view-aspect-and-zoom` 1.6: a pinned anchor keeps its world
+    /// position across `Column → Sections → Column`, including through the
+    /// aspect-derived wrap.
+    ///
+    /// The pin travels the two ways `App::solve_graph_positions` carries it: as
+    /// a fixed world position into the column arrangement (the NodeId-keyed
+    /// carry read back from the previous graph's positions) and as a fixed node
+    /// index into the sections solve, where it must hold the lane slot the
+    /// aspect-derived seed gave it. The wide pane (4.0) wraps the sections
+    /// fixture so the pinned node's lane starts a new row; the pin must survive
+    /// that, and the section reorder must not scramble the other nodes' order.
+    #[test]
+    fn pinned_anchor_survives_column_sections_column_around_the_aspect_wrap() {
+        let graph = wrapped_stack_graph();
+        let widths = estimated_widths(&graph);
+        let wide_pane = Some(4.0f32);
+        // Lane 10 of the fixture: row 0 under the fixed target, row 1 once the
+        // wide pane derives a narrower row (asserted below).
+        let pinned = 12usize;
+        // Off the column slot grid on both axes, so a solve that dropped the
+        // pin could not land here by accident.
+        let anchor = (1015.0f32, 133.0f32);
+        let pins = [(pinned, anchor)];
+
+        // Sequence of the unpinned nodes ordered by position: the wrap may
+        // legitimately move nodes, but it must not reorder them.
+        let order = |positions: &[(f32, f32)]| {
+            let mut indices: Vec<usize> = (0..positions.len()).filter(|&i| i != pinned).collect();
+            indices.sort_by(|&a, &b| {
+                positions[a]
+                    .0
+                    .total_cmp(&positions[b].0)
+                    .then(positions[a].1.total_cmp(&positions[b].1))
+            });
+            indices
+        };
+
+        // The wide pane must actually wrap, and the pin's lane must be one the
+        // wrap moves — otherwise this test exercises the pre-aspect seed.
+        let seed_wrapped = seed_positions_sections(&graph, wide_pane);
+        let seed_fixed = seed_positions_sections(&graph, None);
+        assert!(
+            sections_lanes(&graph, wide_pane).row_count() > 1,
+            "the wide pane must wrap this fixture into more than one row"
+        );
+        assert_ne!(
+            seed_wrapped[pinned], seed_fixed[pinned],
+            "node {pinned} must cross the wrap's row boundary, else the aspect is unexercised"
+        );
+
+        // Column before: the carry puts the pinned node exactly at its world
+        // position and the other nodes keep their unpinned column order.
+        let column_before = solve_columns_pinned(&graph, &widths, LayoutOrdering::Strict, &pins);
+        assert_eq!(
+            column_before[pinned], anchor,
+            "the pinned node must sit exactly at the carried world position"
+        );
+        assert_eq!(
+            order(&column_before),
+            order(&solve_columns(&graph, &widths, LayoutOrdering::Strict)),
+            "the other nodes keep their column order around the pin"
+        );
+
+        // Sections: the pin holds the wrapped lane slot the seed gave it — the
+        // relaxation, the tether and the non-overlap pass all leave it alone —
+        // while the other nodes keep the wrapped seed's lane order.
+        let sections = solve_sections(&graph, &[pinned], SolveKnobs::default(), wide_pane);
+        assert_eq!(
+            sections[pinned], seed_wrapped[pinned],
+            "the pin must hold its wrapped lane slot through the sections relaxation"
+        );
+        assert_finite_and_bounded(&sections);
+        let lanes = sections_lanes(&graph, wide_pane);
+        let lane_order = |positions: &[(f32, f32)]| {
+            let mut indices: Vec<usize> = (0..positions.len()).filter(|&i| i != pinned).collect();
+            indices.sort_by(|&a, &b| {
+                lanes
+                    .row_of(a)
+                    .cmp(&lanes.row_of(b))
+                    .then(positions[a].0.total_cmp(&positions[b].0))
+                    .then(positions[a].1.total_cmp(&positions[b].1))
+            });
+            indices
+        };
+        assert_eq!(
+            lane_order(&sections),
+            lane_order(&seed_wrapped),
+            "the other nodes keep the wrapped row-by-row lane order"
+        );
+        assert_eq!(
+            sections,
+            solve_sections(&graph, &[pinned], SolveKnobs::default(), wide_pane),
+            "the sections solve is deterministic for the same inputs"
+        );
+
+        // Column after: identical world position for the pin, identical
+        // arrangement for everyone else, and the order is unchanged.
+        let column_after = solve_columns_pinned(&graph, &widths, LayoutOrdering::Strict, &pins);
+        assert_eq!(
+            column_after[pinned], column_before[pinned],
+            "the pinned world position must be identical across Column → Sections → Column"
+        );
+        assert_eq!(
+            column_after, column_before,
+            "the rest of the column arrangement must survive the sections interlude"
+        );
+        assert_eq!(
+            order(&column_after),
+            order(&column_before),
+            "the other nodes keep their order across the round trip"
+        );
+        assert_eq!(
+            solve_columns_pinned(&graph, &widths, LayoutOrdering::Strict, &pins),
+            column_after,
+            "the column solve is deterministic for the same inputs"
         );
     }
 }

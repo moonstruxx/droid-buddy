@@ -196,7 +196,7 @@ fn phase_graph_solve() {
         let cost = CostModel::default();
         let options = graph::GraphOptions::default();
         let g = graph::Graph::build_from_patch(&patch, &clusters, &cost, &options);
-        let positions = layout::solve(&g, &[], layout::SolveKnobs::default());
+        let positions = layout::solve(&g, &[], layout::SolveKnobs::default(), None);
         // The solver must return one position per node.
         assert_eq!(positions.len(), g.nodes.len());
         start.elapsed()
@@ -237,7 +237,7 @@ fn phase_force_solve_and_separation() {
             // wraps only what this phase is the guard for — the solve and its
             // separation post-condition, at the solver's default knobs.
             let start = Instant::now();
-            let positions = layout::solve(&g, &[], layout::SolveKnobs::default());
+            let positions = layout::solve(&g, &[], layout::SolveKnobs::default(), None);
             // The solver must return one position per node.
             assert_eq!(positions.len(), g.nodes.len());
             start.elapsed()

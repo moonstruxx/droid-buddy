@@ -21,8 +21,15 @@ second framing implementation.
 #### Scenario: Leaving the framed view
 
 - **WHEN** the user presses `Esc` after a zoom-to-selection
-- **THEN** the transient framing is dropped the same way a minimap region zoom is dropped, and
-  the graph view is usable again with no selection change.
+- **THEN** there is no framing state to drop, because the action stores none: `Esc` keeps its pane
+  meaning (a marquee in flight is cancelled first, otherwise the focused view closes), the
+  selection does not change, and reopening the graph lands on the normal first-frame fit
+- **AND** `Shift+C` is the in-place way back to the whole-graph fit, as it always was
+
+<!-- Reconciled 2026-12-12 during implementation: the minimap region zoom stores no pre-action
+camera either, so "dropped the same way" means "no second escape semantics", not "a camera is
+restored". Adding a marker or an Esc branch would have given the graph pane two meanings for one
+key, which design D4 rejects. -->.
 
 #### Scenario: Empty selection is a silent no-op
 
