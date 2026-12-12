@@ -4779,6 +4779,9 @@ mod tests {
         // `i` the influence filter, and `Alt+[`/`Alt+]` the cable tension.
         let mut app = app_with_fixture();
         open_graph_slot(&mut app);
+        // `h` is asserted from the column start of its cycle; sections is the
+        // out-of-box default since graph-view-aspect-and-zoom 1.7.
+        app.layout_mode = crate::config::LayoutMode::Column;
         handle_event(&key(KeyCode::Char('h')), &mut app);
         assert_eq!(app.layout_mode, crate::config::LayoutMode::Force);
         assert_eq!(app.status_message, "Layout: force");
@@ -5868,7 +5871,9 @@ mod tests {
             .collect();
         app.set_graph_selection(ids.clone());
 
-        // `h`: Column -> Force, rebuilds and reports the mode.
+        // `h`: Column -> Force, rebuilds and reports the mode. Pinned to the
+        // column start; sections is the out-of-box default (1.7).
+        app.layout_mode = crate::config::LayoutMode::Column;
         assert_eq!(app.layout_mode, crate::config::LayoutMode::Column);
         handle_event(&key(KeyCode::Char('h')), &mut app);
         assert_eq!(app.layout_mode, crate::config::LayoutMode::Force);
@@ -7278,6 +7283,9 @@ mod tests {
         // arrangement from the default column path to the force solver. The
         // rebuild re-solves under the new mode and the status names the mode.
         let mut app = app_with_fixture();
+        // `h` is the column → force toggle; sections is the out-of-box default
+        // since graph-view-aspect-and-zoom 1.7, so start on the column path.
+        app.layout_mode = crate::config::LayoutMode::Column;
         assert_eq!(app.layout_mode, crate::config::LayoutMode::Column);
         handle_event(&key(KeyCode::Char('g')), &mut app);
         handle_event(&key(KeyCode::Char('g')), &mut app);
@@ -7309,6 +7317,10 @@ mod tests {
         handle_event(&key(KeyCode::Char('g')), &mut app);
         handle_event(&key(KeyCode::Char('g')), &mut app);
         assert!(app.pane_holding(ViewType::Graph).is_some());
+        // The cycle is asserted from its Column-Strict start; sections is the
+        // out-of-box default since graph-view-aspect-and-zoom 1.7.
+        app.layout_mode = crate::config::LayoutMode::Column;
+        app.layout_ordering = crate::config::LayoutOrdering::Strict;
 
         handle_event(&key(KeyCode::Char('a')), &mut app);
 

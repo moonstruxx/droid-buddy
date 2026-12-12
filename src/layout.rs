@@ -284,24 +284,23 @@ pub const SECTIONS_LANE_MAX_NODE_W: f32 = 240.0;
 /// Fallback row width in world units for the wrapped sections seed when no
 /// graph pane is laid out (sections-black-hole-solver 3.8; `None` keeps this
 /// fixed target per `graph-view-aspect-and-zoom` D1). With a pane aspect the
-/// row target is derived in `sections_row_target` instead.
+/// row target is chosen in `sections_row_target` by measuring the packing.
 ///
 /// `sections_lanes` packs lanes left→right while they fit under the target and
 /// wraps to a new row otherwise. The constant was chosen so a ~500-lane patch
 /// (e.g. `fixtures/own_scale.ini`, 510 lanes) wraps into a roughly square grid
 /// (measured 2732 × 2500, i.e. aspect 2732 / 2500 ≈ 1.093) instead of the
-/// ~40:1 diagonal ribbon the old pitch seed produced. The derived target is
-/// checked against that measurement: at aspect 1.093 it must wrap the fixture
-/// into the same packed row count this fixed target does (18 rows today).
+/// ~40:1 diagonal ribbon the old pitch seed produced. It is the pre-aspect
+/// baseline and the search's grid anchor, but not a pinned continuity point:
+/// `droid_tui-m0q` re-baselined the old "same wrap count at aspect 1.093"
+/// clause because a target chosen by measuring the packing lands on the closer
+/// 19-row packing there (bbox aspect 1.184, 0.08 from the pane) instead of this
+/// constant's 18-row packing (1.359, 0.22 from the pane). The spec delta's
+/// scenario is amended to that closer-packing property in the same change.
 ///
-/// Derivation choice (task 1.3): **height-based**. The derived target is the
-/// width a grid of roughly `√lanes` rows wants for the grid's bounding box to
-/// take the pane's aspect, computed from the **summed lane heights** —
-/// `aspect · (Σ lane_h + lanes · SECTIONS_ROW_GAP) / √lanes`. A lane-count-only
-/// derivation loses because it cannot see how tall the lanes stack: two
-/// patches with the same lane count but different stack heights would get the
-/// same target, so a patch of multi-node lanes would wrap into a row too wide
-/// for its own height.
+/// The row target is also where the grid's *pitch* is anchored: the search's
+/// candidates are `2^(1/8)` steps upward from 250, so this constant is never
+/// more than half a step away from a candidate and remains the `None` fallback.
 pub const SECTIONS_ROW_TARGET_W: f32 = 4000.0;
 
 /// Horizontal gap between adjacent lanes inside one row, in world units.
@@ -898,13 +897,45 @@ struct SectionsSeed {
 /// hash iteration order.
 fn sections_lanes(graph: &Graph, aspect: Option<f32>) -> SectionsLanes {
     let (lane, lane_w, lane_h) = sections_lane_extents(graph);
-    let lane_count = lane_w.len();
-    let row_target = sections_row_target(aspect, &lane_h);
+    let row_target = sections_row_target(aspect, &lane_w, &lane_h);
+    let packed = pack_lanes(&lane_w, &lane_h, row_target);
+    SectionsLanes {
+        lane,
+        slot: packed.slot,
+        row: packed.row,
+    }
+}
 
-    // Pack the lanes into rows, in ascending lane order.
+/// One packing of the lane extents into wrapped rows, plus the bounding box the
+/// packed grid claims.
+///
+/// `bbox` is `(width, height)` over the lanes' slots **and their lane extents**
+/// (not just the slot origins): the widest row and the lowest row's bottom. It
+/// is the number the aspect-driven target search measures, so the derived
+/// target can be chosen from the packing it actually produces instead of from a
+/// closed form that assumes a uniform grid.
+struct PackedLanes {
+    /// `(left x, top y)` per lane index.
+    slot: Vec<(f32, f32)>,
+    /// Row index per lane.
+    row: Vec<usize>,
+    /// `(width, height)` the packed lanes occupy.
+    bbox: (f32, f32),
+}
+
+/// Pack the lanes into rows under `row_target`, in ascending lane order.
+///
+/// A lane starts a new row when placing it would push `row_x + lane_w` past the
+/// target *and* the row already holds a lane; `row_h` is the tallest lane stack
+/// in the row, so rows never overlap vertically. Empty lanes keep their slot at
+/// [`SECTIONS_LANE_MIN_W`] on both axes. Pure: lane order, extents and target
+/// fully determine the result.
+fn pack_lanes(lane_w: &[f32], lane_h: &[f32], row_target: f32) -> PackedLanes {
+    let lane_count = lane_w.len();
     let mut slot = vec![(0.0f32, 0.0f32); lane_count];
     let mut row = vec![0usize; lane_count];
     let (mut row_x, mut row_y, mut row_h) = (0.0f32, 0.0f32, 0.0f32);
+    let (mut width, mut height) = (0.0f32, 0.0f32);
     let mut row_index = 0usize;
     let mut row_has_lane = false;
     for s in 0..lane_count {
@@ -926,12 +957,17 @@ fn sections_lanes(graph: &Graph, aspect: Option<f32>) -> SectionsLanes {
         }
         slot[s] = (row_x, row_y);
         row[s] = row_index;
+        width = width.max(row_x + w);
+        height = height.max(row_y + h);
         row_x += w + SECTIONS_LANE_GAP;
         row_h = row_h.max(h);
         row_has_lane = true;
     }
-
-    SectionsLanes { lane, slot, row }
+    PackedLanes {
+        slot,
+        row,
+        bbox: (width, height),
+    }
 }
 
 /// Lane assignment plus per-lane extents for the sections seed: the clamped
@@ -981,26 +1017,67 @@ fn sections_lane_extents(graph: &Graph) -> (Vec<usize>, Vec<f32>, Vec<f32>) {
     (lane, lane_w, lane_h)
 }
 
-/// Row width target for the packing walk, derived from the pane aspect
-/// (`graph-view-aspect-and-zoom` task 1.3).
+/// Multiplicative step between candidate row targets: `2^(1/8)` (≈ 9 % in the
+/// target, ≈ 19 % in the realized aspect of a grid whose aspect grows roughly
+/// quadratically with the target). Measured against the closed form it replaced:
+/// a quarter-octave grid leaves the 1.6-aspect packing on the 1.36-aspect row
+/// count, an eighth-octave grid lands on 1.66 and solves to ~1.6.
+const SECTIONS_ROW_TARGET_STEP: f32 = 1.090_507_7;
+
+/// Candidate row targets for the aspect search: [`SECTIONS_ROW_TARGET_W`]
+/// scaled by `2^(k/8)` from 250 (above [`SECTIONS_LANE_MAX_NODE_W`], so the
+/// smallest candidate cannot fit two lanes and yields the tallest packing) to
+/// 64 000 (wide enough that `fixtures/own_scale.ini` packs into two rows at
+/// aspect 178, so the widest packings the grid needs are reachable), with the
+/// fixed fallback near the middle (grid[32] is 250 × 2^4 ≈ 4000). Generated by
+/// a const block so the list is fixed at compile time: the search has no RNG
+/// and no per-run list construction.
+const SECTIONS_ROW_TARGET_CANDIDATES: [f32; 65] = {
+    let mut grid = [0.0f32; 65];
+    grid[0] = 250.0;
+    let mut i = 1;
+    while i < 65 {
+        grid[i] = grid[i - 1] * SECTIONS_ROW_TARGET_STEP;
+        i += 1;
+    }
+    grid
+};
+
+/// Row width target for the packing walk, chosen by measuring the packing from
+/// the pane aspect (`graph-view-aspect-and-zoom` task 1.3).
 ///
 /// `None` (or a non-finite / non-positive aspect) keeps the fixed
-/// [`SECTIONS_ROW_TARGET_W`] — the pre-aspect baseline. Otherwise the target is
-/// the width a grid of roughly `√lanes` rows needs for its bounding box to take
-/// the pane aspect: `aspect · (Σ lane_h + lanes · SECTIONS_ROW_GAP) / √lanes`.
-/// The summed lane heights are the patch's vertical budget; see the derivation
-/// note on [`SECTIONS_ROW_TARGET_W`]. Empty lanes are credited the packer's
-/// floor so the sum matches the packing walk.
-fn sections_row_target(aspect: Option<f32>, lane_h: &[f32]) -> f32 {
-    let count = lane_h.len() as f32;
-    let Some(a) = aspect.filter(|a| a.is_finite() && *a > 0.0) else {
+/// [`SECTIONS_ROW_TARGET_W`] — the pre-aspect baseline, byte-identical.
+/// Otherwise every candidate of [`SECTIONS_ROW_TARGET_CANDIDATES`] is packed
+/// ([`pack_lanes`]) and the one whose realized bounding-box aspect is closest to
+/// the pane aspect in log space wins. The closed form this replaced
+/// (`aspect · (Σ lane_h + lanes · SECTIONS_ROW_GAP) / √lanes`) assumed a uniform
+/// grid; the greedy packer's realized aspect grows roughly quadratically with
+/// that estimate, so a wide pane received far too few rows and the graph
+/// flattened into a ribbon on a wide pane — the measured defect this search
+/// removes. Ties go to the later candidate, i.e. the larger target and (for
+/// two different packings) the one with fewer rows; the list and the walk are
+/// fixed, so the choice is deterministic.
+fn sections_row_target(aspect: Option<f32>, lane_w: &[f32], lane_h: &[f32]) -> f32 {
+    let Some(pane) = aspect.filter(|a| a.is_finite() && *a > 0.0) else {
         return SECTIONS_ROW_TARGET_W;
     };
-    if count <= 0.0 {
+    if lane_w.is_empty() {
         return SECTIONS_ROW_TARGET_W;
     }
-    let stacked: f32 = lane_h.iter().map(|&h| h.max(SECTIONS_LANE_MIN_W)).sum();
-    a * (stacked + count * SECTIONS_ROW_GAP) / count.sqrt()
+    let pane = pane.ln();
+    let mut best = (f32::INFINITY, SECTIONS_ROW_TARGET_W);
+    for &target in &SECTIONS_ROW_TARGET_CANDIDATES {
+        let (width, height) = pack_lanes(lane_w, lane_h, target).bbox;
+        if !(width > 0.0 && height > 0.0) {
+            continue;
+        }
+        let distance = ((width / height).ln() - pane).abs();
+        if distance <= best.0 {
+            best = (distance, target);
+        }
+    }
+    best.1
 }
 
 /// Sections-mode seed: lane geometry plus each node's own stacked target
@@ -6435,36 +6512,134 @@ mod tests {
         );
     }
 
-    /// `graph-view-aspect-and-zoom` 1.3: the fixed row target was measured on
-    /// `fixtures/own_scale.ini` reading roughly square at 2732 × 2500, i.e.
-    /// aspect 2732 / 2500 ≈ 1.093. At that aspect the aspect-derived target must
-    /// wrap the fixture into exactly the same number of rows as the fixed
-    /// target, so a live pane at the recorded aspect keeps today's arrangement.
+    /// `graph-view-aspect-and-zoom` 1.3, re-baselined by `droid_tui-m0q`: the
+    /// row target is now chosen by measuring the packing, not by the closed form.
+    /// The historical measurement (`fixtures/own_scale.ini` read 2732 × 2500,
+    /// i.e. aspect 1.093) is the fixture for the choice, but a measurement-driven
+    /// target cannot also keep the fixed target's wrap count: the closest packing
+    /// there is 19 rows at aspect 1.184 (0.08 in log space), ahead of the fixed
+    /// target's 18 rows at 1.359 (0.22). The spec delta's continuity clause is
+    /// amended to this closer-packing property in the same change.
     #[test]
     fn sections_row_target_keeps_the_measured_wrap_count_at_the_recorded_aspect() {
         let graph = graph_from_fixture("fixtures/own_scale.ini");
         let recorded_aspect = 2732.0 / 2500.0;
-        let rows_fixed = sections_lanes(&graph, None).row_count();
-        let rows_derived = sections_lanes(&graph, Some(recorded_aspect)).row_count();
+        let (_, lane_w, lane_h) = sections_lane_extents(&graph);
+
         assert_eq!(
-            rows_fixed, 18,
-            "the 510-lane fixture packs into 18 rows today"
-        );
-        assert_eq!(
-            rows_derived, rows_fixed,
-            "the derived target at the measured aspect {recorded_aspect} changed the wrap count"
+            sections_lanes(&graph, None).row_count(),
+            18,
+            "the 510-lane fixture packs into 18 rows under the fixed target"
         );
 
-        // `None` is the pre-aspect baseline, and at the measured aspect the
-        // derived target sits in the same row as the fixed one it replaces.
-        let (_, _, lane_h) = sections_lane_extents(&graph);
-        assert_eq!(sections_row_target(None, &lane_h), SECTIONS_ROW_TARGET_W);
-        let target = sections_row_target(Some(recorded_aspect), &lane_h);
-        assert!(
-            (target / SECTIONS_ROW_TARGET_W - 1.0).abs() < 0.05,
-            "derived target {target} should sit within 5% of the fixed {SECTIONS_ROW_TARGET_W} \
-             at the aspect it was measured for"
+        let fixed = pack_lanes(&lane_w, &lane_h, SECTIONS_ROW_TARGET_W);
+        let target = sections_row_target(Some(recorded_aspect), &lane_w, &lane_h);
+        let chosen = pack_lanes(&lane_w, &lane_h, target);
+        let chosen_rows = chosen.row.iter().copied().max().map_or(0, |m| m + 1);
+        assert_eq!(
+            sections_lanes(&graph, Some(recorded_aspect)).row_count(),
+            chosen_rows,
+            "the solved seed must pack at the target the search chose"
         );
+
+        let pane = recorded_aspect.ln();
+        let distance = |p: &PackedLanes| ((p.bbox.0 / p.bbox.1).ln() - pane).abs();
+        assert!(
+            distance(&chosen) < distance(&fixed),
+            "the chosen packing ({:.3}) must track the recorded aspect better than the fixed \
+             target's ({:.3})",
+            chosen.bbox.0 / chosen.bbox.1,
+            fixed.bbox.0 / fixed.bbox.1
+        );
+        assert_eq!(
+            chosen_rows, 19,
+            "the re-baselined wrap count at aspect {recorded_aspect}"
+        );
+
+        // `None` is the pre-aspect baseline and still resolves to the fixed target.
+        assert_eq!(
+            sections_row_target(None, &lane_w, &lane_h),
+            SECTIONS_ROW_TARGET_W
+        );
+    }
+
+    /// `droid_tui-m0q`: the solved sections bounding box tracks the pane aspect
+    /// across narrow and wide panes. The bound is 10 %: the seed packs on a
+    /// discrete row grid, so the closest wrapping sits a few percent off
+    /// (measured worst 6.9 % across these aspects, at 3.2) and the relaxation
+    /// fine-tunes from there. Before this fix, 1.6 solved to 2.86 and 3.2 to
+    /// 11.47 — 79 % and 258 % off.
+    #[test]
+    fn sections_solved_bbox_tracks_the_pane_aspect() {
+        let graph = graph_from_fixture("fixtures/own_scale.ini");
+        let sizes = node_world_sizes(&graph);
+        for pane in [0.376f32, 0.548, 0.685, 0.8, 1.0928, 1.326, 1.6, 2.253, 3.2] {
+            let solved = solve_sections(&graph, &[], SolveKnobs::default(), Some(pane));
+            assert_finite_and_bounded(&solved);
+            let aspect = body_bbox_aspect(&solved, &sizes);
+            assert!(
+                (aspect / pane - 1.0).abs() <= 0.10,
+                "pane aspect {pane}: solved bbox aspect {aspect} is outside the 10 % band"
+            );
+        }
+
+        // The 12-node fixture is the other measured defect: pane 3.2 solved to
+        // 9.09 before the fix; its discrete row grid cannot do better than a few
+        // percent here, which the same 10 % band covers.
+        let buttons = graph_from_fixture("fixtures/own_buttons.ini");
+        let sizes = node_world_sizes(&buttons);
+        let solved = solve_sections(&buttons, &[], SolveKnobs::default(), Some(3.2));
+        assert_finite_and_bounded(&solved);
+        let aspect = body_bbox_aspect(&solved, &sizes);
+        assert!(
+            (aspect / 3.2 - 1.0).abs() <= 0.10,
+            "own_buttons at pane 3.2 solved to bbox aspect {aspect}"
+        );
+    }
+
+    /// `droid_tui-m0q`: without a pane the target stays the fixed
+    /// [`SECTIONS_ROW_TARGET_W`] and the packing is exactly its packing, so the
+    /// pre-aspect seed and solve are unchanged (the older
+    /// `*_with_no_aspect_reproduces_pre_aspect_positions` tests pin the position
+    /// literals). With a pane the search is deterministic.
+    #[test]
+    fn sections_row_target_keeps_the_fixed_packing_without_a_pane() {
+        let graph = graph_from_fixture("fixtures/own_buttons.ini");
+        let (_, lane_w, lane_h) = sections_lane_extents(&graph);
+        for none in [None, Some(f32::NAN), Some(0.0), Some(-2.0)] {
+            assert_eq!(
+                sections_row_target(none, &lane_w, &lane_h),
+                SECTIONS_ROW_TARGET_W,
+                "no usable pane aspect must keep the fixed target"
+            );
+        }
+
+        let fixed = pack_lanes(&lane_w, &lane_h, SECTIONS_ROW_TARGET_W);
+        let packed = sections_lanes(&graph, None);
+        assert_eq!(packed.slot, fixed.slot, "None must pack exactly as before");
+        assert_eq!(packed.row, fixed.row, "None must pack exactly as before");
+
+        let wide = Some(3.2f32);
+        assert_eq!(
+            solve_sections(&graph, &[], SolveKnobs::default(), wide),
+            solve_sections(&graph, &[], SolveKnobs::default(), wide),
+            "the aspect search is deterministic for the same inputs"
+        );
+    }
+
+    /// World bounding-box aspect of a solved position set with each node body's
+    /// half-extents included — the box the camera frames, and the measurement
+    /// `droid_tui-m0q` recorded the defect with.
+    fn body_bbox_aspect(positions: &[(f32, f32)], sizes: &[(f32, f32)]) -> f32 {
+        let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+        for ((x, y), (w, h)) in positions.iter().zip(sizes) {
+            min_x = min_x.min(x - w / 2.0);
+            max_x = max_x.max(x + w / 2.0);
+            min_y = min_y.min(y - h / 2.0);
+            max_y = max_y.max(y + h / 2.0);
+        }
+        (max_x - min_x) / (max_y - min_y)
     }
 
     /// `graph-view-aspect-and-zoom` 1.4: a patch whose nodes share few depths
@@ -6585,22 +6760,37 @@ mod tests {
         );
         assert_finite_and_bounded(&sections);
         let lanes = sections_lanes(&graph, wide_pane);
-        let lane_order = |positions: &[(f32, f32)]| {
-            let mut indices: Vec<usize> = (0..positions.len()).filter(|&i| i != pinned).collect();
-            indices.sort_by(|&a, &b| {
-                lanes
-                    .row_of(a)
-                    .cmp(&lanes.row_of(b))
-                    .then(positions[a].0.total_cmp(&positions[b].0))
-                    .then(positions[a].1.total_cmp(&positions[b].1))
-            });
-            indices
-        };
-        assert_eq!(
-            lane_order(&sections),
-            lane_order(&seed_wrapped),
-            "the other nodes keep the wrapped row-by-row lane order"
-        );
+        // Lane order is a row-by-row property, not a per-node x sort: lane 0
+        // holds three stacked nodes, and size-aware repulsion may nudge their
+        // x by a few units once the wide pane packs a different set of lanes
+        // into their row (measured: nodes 0..2 shift by < 5 units at pane 4.0,
+        // while every lane slot is 280 apart). So compare each row's per-lane
+        // mean x: the relaxation must keep lane n left of lane n+1.
+        let mut lane_means = vec![(0.0f32, 0usize); lanes.slot.len()];
+        for (i, &(x, _)) in sections.iter().enumerate() {
+            if i != pinned {
+                let entry = &mut lane_means[lanes.lane[i]];
+                entry.0 += x;
+                entry.1 += 1;
+            }
+        }
+        for row in 0..lanes.row_count() {
+            let row_lanes: Vec<(usize, f32)> = (0..lanes.slot.len())
+                .filter(|&s| lanes.row[s] == row && lane_means[s].1 > 0)
+                .map(|s| (s, lane_means[s].0 / lane_means[s].1 as f32))
+                .collect();
+            for pair in row_lanes.windows(2) {
+                assert!(
+                    pair[0].1 < pair[1].1,
+                    "row {row}: lane {} must stay left of lane {} after the relaxation, \
+                     means {} vs {}",
+                    pair[0].0,
+                    pair[1].0,
+                    pair[0].1,
+                    pair[1].1
+                );
+            }
+        }
         assert_eq!(
             sections,
             solve_sections(&graph, &[pinned], SolveKnobs::default(), wide_pane),

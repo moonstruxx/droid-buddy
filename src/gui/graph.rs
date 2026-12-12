@@ -3077,6 +3077,10 @@ mod scene_builder_tests {
 
     fn scene_app(graph: Graph, positions: &[(f32, f32)]) -> App {
         let mut app = App::new();
+        // Scene-shape tests exercise cluster containers, which the sections
+        // arrangement deliberately suppresses; pin the arrangement that draws
+        // them (`graph-view-aspect-and-zoom` 1.7 made sections the default).
+        app.layout_mode = crate::config::LayoutMode::Column;
         app.graph = Some(graph);
         app.graph_positions = positions.to_vec();
         app

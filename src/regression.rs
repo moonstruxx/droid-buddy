@@ -1271,6 +1271,11 @@ fn anchor_graph() -> &'static AnchorGraph {
         const ANCHOR_PATH: &str = "fixtures/own_scale.ini";
         let patch = Patch::from_ini_file(Path::new(ANCHOR_PATH)).unwrap();
         let mut app = App::new();
+        // The shared anchor's contract is the COLUMN arrangement (see
+        // `AnchorGraph`): its reserved-block non-overlap and cluster containers
+        // are column properties. Sections became the out-of-box default in
+        // graph-view-aspect-and-zoom 1.7.
+        app.layout_mode = crate::config::LayoutMode::Column;
         app.load_patch(patch);
         app.open_graph();
         assert!(
@@ -1301,6 +1306,11 @@ fn anchor_app(zoom: f32) -> App {
     // over per-node geometry indexed parallel to `graph.nodes`, which grouping —
     // on by default — replaces with group nodes.
     app.graph_grouping.group_enabled = false;
+    // The column arrangement is the subject here: 1c asserts its reserved-block
+    // non-overlap argument and the LOD block asserts its banner-cluster
+    // containers, both of which the sections arrangement does not provide
+    // (`graph-view-aspect-and-zoom` 1.7 made sections the out-of-box default).
+    app.layout_mode = crate::config::LayoutMode::Column;
     app.graph = Some(anchor.graph.clone());
     app.graph_positions = anchor.positions.clone();
     app.graph_camera = Some(preset_camera(zoom));

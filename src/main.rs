@@ -347,6 +347,10 @@ mod windowed {
                     // before the scene build so this frame draws the seed. The
                     // camera fit below still uses the solved `graph_positions`
                     // (the final layout), so it does not chase the animation.
+                    // The first solve after a patch load ran before any pane rect
+                    // existed; adopt the live pane aspect once, then start the
+                    // settle it re-arms (graph-view-aspect-and-zoom 1.7).
+                    self.app.adopt_pending_seed_aspect();
                     self.app.begin_graph_settle();
                     // The rect the graph scene will be painted into this frame:
                     // the class-layout pane holding the graph when one is open,
@@ -495,7 +499,9 @@ mod tests {
         let settings = config::Settings::default();
         let mut app = App::new();
         seed_app(&mut app, &settings);
-        assert_eq!(app.layout_mode, config::LayoutMode::Column);
+        // graph-view-aspect-and-zoom 1.7: the aspect-consuming sections
+        // arrangement is the out-of-box default.
+        assert_eq!(app.layout_mode, config::LayoutMode::Sections);
         assert_eq!(app.layout_ordering, config::LayoutOrdering::Strict);
     }
 

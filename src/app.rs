@@ -952,6 +952,13 @@ pub struct App {
     /// `graph_settle` so the animation starts on a painted frame with a real
     /// clock, not inside the solve.
     graph_settle_pending: bool,
+    /// Set by a solve that ran without a live pane aspect (patch load, `open_graph`,
+    /// a rebuild before the first paint published geometry) and consumed by
+    /// [`App::adopt_pending_seed_aspect`] in the window loop as soon as a graph pane
+    /// rect exists (`graph-view-aspect-and-zoom` 1.7). Without it the first solve
+    /// always used the fixed pre-aspect row target, so a Sections default still
+    /// opened at the 4000-unit ribbon shape until the user pressed an arrangement key.
+    graph_aspect_pending: bool,
     /// Pending native-window request: queued at startup, consumed by the
     /// windowed run-loop in `main.rs` via [`App::take_graph_window_request`]
     /// each frame. See [`GraphWindowRequest`].
@@ -1410,6 +1417,7 @@ impl App {
             graph_canvas_px: None,
             graph_settle: None,
             graph_settle_pending: false,
+            graph_aspect_pending: false,
             tension: crate::layout::DEFAULT_TENSION,
             layout_mode: crate::config::DEFAULT_LAYOUT_MODE,
             layout_ordering: crate::config::DEFAULT_LAYOUT_ORDERING,
@@ -4207,6 +4215,41 @@ impl App {
         self.graph_settle = Some(crate::graph_anim::GraphSettle::new(seed));
     }
 
+    /// Re-solve once with the live pane aspect that the first paint published
+    /// (`graph-view-aspect-and-zoom` 1.7).
+    ///
+    /// A patch load and [`App::open_graph`] solve before any frame has published
+    /// `pane_hit_rects`, so the aspect is `None` there and the seed falls back to
+    /// the fixed pre-aspect row target — on the default sections arrangement that
+    /// opened a 4000-unit-wide ribbon in an upright pane until the user pressed an
+    /// arrangement key. This runs once, from the window loop right after
+    /// [`App::begin_graph_settle`], and no-ops for every later frame: the flag is
+    /// cleared on the first adoption, so a pane resize still does not re-solve
+    /// (design D3).
+    ///
+    /// Returns whether a re-solve happened.
+    pub fn adopt_pending_seed_aspect(&mut self) -> bool {
+        if !self.graph_aspect_pending {
+            return false;
+        }
+        let Some(aspect) = Self::pane_aspect(self.live_graph_viewport()) else {
+            return false;
+        };
+        let Some(graph) = self.graph.clone() else {
+            return false;
+        };
+        self.graph_aspect_pending = false;
+        let pins = self.pinned_indices(&graph);
+        self.graph_positions = self.solve_graph_positions(&graph, &pins, Some(aspect));
+        self.invalidate_grouped_view();
+        self.fit_graph_camera(self.refit_viewport());
+        // The queued settle was seeded from the aspect-less solve; re-arm it so the
+        // animation plays from the adopted arrangement instead of the ribbon.
+        self.graph_settle = None;
+        self.graph_settle_pending = true;
+        true
+    }
+
     /// Whether a settle animation is running and still relevant to the current
     /// layout (a length change invalidates it). The window loop keeps
     /// requesting redraws while this is true.
@@ -4400,6 +4443,11 @@ impl App {
             }
             None => Vec::new(),
         };
+        // A solve with no live pane rect used the pre-aspect fallback target;
+        // remember it so the window loop can adopt the real aspect once the
+        // first paint has published the pane geometry
+        // (`graph-view-aspect-and-zoom` 1.7).
+        self.graph_aspect_pending = aspect.is_none();
         (graph, positions)
     }
 
@@ -5660,7 +5708,16 @@ mod tests {
             !app.graph_settle_active(),
             "past the duration the settle is done"
         );
-        assert_eq!(app.graph_display_positions(), app.graph_positions);
+        // Sections positions are not grid-snapped, so the settle's interpolation
+        // at t >= 1 lands on the solved values to float precision, not exactly.
+        let shown = app.graph_display_positions();
+        assert_eq!(shown.len(), app.graph_positions.len());
+        for (a, b) in shown.iter().zip(&app.graph_positions) {
+            assert!(
+                (a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3,
+                "{a:?} vs {b:?}"
+            );
+        }
     }
 
     #[test]
@@ -5722,6 +5779,61 @@ mod tests {
             last_solver_aspect(),
             None,
             "a headless rebuild must seed with no pane aspect"
+        );
+    }
+
+    #[test]
+    fn out_of_box_default_adopts_the_live_pane_aspect_on_the_first_frame() {
+        // The real user path of graph-view-aspect-and-zoom 1.7: no `[layout]`
+        // table, so the store default applies, and no frame has published a pane
+        // rect at load time.
+        let mut app = App::new();
+        assert_eq!(
+            app.layout_mode,
+            crate::config::LayoutMode::Sections,
+            "the aspect-aware arrangement is the out-of-box default"
+        );
+        let patch = Patch::from_ini_file(Path::new("fixtures/own_scale.ini")).unwrap();
+        app.load_patch(patch);
+        app.open_graph();
+        assert_eq!(
+            last_solver_aspect(),
+            None,
+            "the load-time solve runs before any pane rect exists"
+        );
+        assert!(
+            app.graph_aspect_pending,
+            "the window loop still owes the aspect adoption"
+        );
+        let (fixed_w, fixed_h) = positions_bbox(&app.graph_positions);
+
+        // The first paint publishes the graph pane: an upright pane, the shape
+        // the reported ribbon appeared in.
+        let pane = app
+            .pane_holding(ViewType::Graph)
+            .expect("the open graph owns a pane");
+        app.pane_hit_rects = vec![(pane, Rect::new(0, 0, 900, 1100))];
+        assert!(
+            app.adopt_pending_seed_aspect(),
+            "the first frame with geometry adopts the aspect"
+        );
+        let pane_aspect = 900.0 / 1100.0;
+        assert_eq!(last_solver_aspect(), Some(pane_aspect));
+
+        let (w, h) = positions_bbox(&app.graph_positions);
+        let aspect = w / h;
+        assert!(
+            (aspect / pane_aspect - 1.0).abs() < 0.3,
+            "the adopted layout must track the upright pane: {w} x {h} is aspect {aspect}, pane {pane_aspect}"
+        );
+        assert_ne!(
+            (w, h),
+            (fixed_w, fixed_h),
+            "adoption must actually re-solve away from the fixed row target"
+        );
+        assert!(
+            !app.adopt_pending_seed_aspect(),
+            "adoption is one-shot: a later pane resize still never re-solves"
         );
     }
 
@@ -6373,16 +6485,20 @@ mod tests {
     }
 
     #[test]
-    fn column_layout_mode_is_default_and_dispatches_after_load_patch() {
+    fn default_layout_mode_is_sections_and_column_dispatches_after_load_patch() {
         let mut app = App::new();
-        assert_eq!(app.layout_mode, crate::config::LayoutMode::Column);
+        // graph-view-aspect-and-zoom 1.7: the aspect-aware sections arrangement
+        // is the out-of-box default (it is the only one whose seed tracks the
+        // live pane shape).
+        assert_eq!(app.layout_mode, crate::config::LayoutMode::Sections);
         assert_eq!(app.layout_ordering, crate::config::LayoutOrdering::Strict);
         let patch = Patch::from_ini_file(Path::new("fixtures/own_buttons.ini")).unwrap();
         app.load_patch(patch);
         // load_patch leaves the arrangement preference untouched: a fresh app
-        // stays on the default column mode after a load.
-        assert_eq!(app.layout_mode, crate::config::LayoutMode::Column);
+        // stays on the default mode after a load.
+        assert_eq!(app.layout_mode, crate::config::LayoutMode::Sections);
         assert_eq!(app.layout_ordering, crate::config::LayoutOrdering::Strict);
+        app.layout_mode = crate::config::LayoutMode::Column;
         app.open_graph();
         let graph = app.graph.as_ref().unwrap();
         let expected = layout::solve_columns(
@@ -6413,6 +6529,9 @@ mod tests {
         // position, then rebuild: the pin must hold it there instead of the
         // solver re-placing it at its natural slot.
         let mut app = App::new();
+        // The column path is the subject: pinned anchors are honored exactly
+        // there. Sections is the out-of-box default since 1.7.
+        app.layout_mode = crate::config::LayoutMode::Column;
         let patch = Patch::from_ini_file(Path::new("fixtures/own_buttons.ini")).unwrap();
         app.load_patch(patch);
         app.open_graph();
@@ -6435,6 +6554,10 @@ mod tests {
         // circuit) and rebuild: the seeded tip pin must hold the tip's OWN
         // previous position at its new index.
         let mut app = App::new();
+        // The column path's NodeId-based pin mapping is the subject (the only
+        // arm that anchors by id); sections is the out-of-box default since 1.7.
+        app.layout_mode = crate::config::LayoutMode::Column;
+        app.layout_ordering = crate::config::LayoutOrdering::Strict;
         let patch = Patch::from_ini_file(Path::new("fixtures/own_buttons.ini")).unwrap();
         app.load_patch(patch);
         app.open_graph();
@@ -6500,6 +6623,8 @@ mod tests {
         let mut app = App::new();
         // Load a patch so apply_arrangement can build a graph
         app.patch = Some(crate::patch::Patch::sample());
+        app.layout_mode = crate::config::LayoutMode::Column;
+        app.layout_ordering = crate::config::LayoutOrdering::Strict;
         assert_eq!(app.layout_mode, crate::config::LayoutMode::Column);
         assert_eq!(app.layout_ordering, crate::config::LayoutOrdering::Strict);
         assert!(
@@ -6561,6 +6686,7 @@ mod tests {
         // stays Column-Strict → Column-Barycenter → Force → Sections.
         let mut app = App::new();
         app.patch = Some(crate::patch::Patch::sample());
+        app.layout_mode = crate::config::LayoutMode::Column;
         app.layout_ordering = crate::config::LayoutOrdering::PatchOrder;
         app.rebuild_graph();
 
