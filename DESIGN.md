@@ -77,6 +77,7 @@ colors:
     edge-latency-legend: blue
   physical:
     skeleton-module-outline: white
+    performance-leader: light-cyan
   panes:
     focus-border: yellow
     unfocused-border: dark-gray
@@ -175,7 +176,7 @@ The interface reads like an instrument panel: the main view is a physical 1:1 fa
 
 ## Theming
 
-Every color is a named semantic token resolved from the active theme at paint time through `egui_color` and `egui_from_rgb`; rendering code contains no raw literals. The token set covers component kinds (`button`, `switch`, `knob`, `cv_in`, `cv_out`, `led`, `fader_led_bar`), shift groups (`shift1`-`shift4`), chrome (`accent`, `muted`, `text`, `status_bg`), viewer keys and highlights (`viewer_key`, `focus_border`, `occurrence_highlight`, `modifier_boolean`, `modifier_exact`), the four minimap signal colors, pane borders (`pane_focus_border` and `pane_unfocused_border`), picker favourites (`picker_fav_file` and `picker_fav_dir`), the graph surface (node and cluster chrome, canvas background, node fill, edge kind colors, highlight and dim tokens, per-kind node frames for controllers and jacks, the register-edge token, diff colors, and the five-stop latency ramp), the physical skeleton outline, validation severity and modal chrome, the optimizer selection and weight tokens, and the optimizer-preview diff tokens (worse red, better blue).
+Every color is a named semantic token resolved from the active theme at paint time through `egui_color` and `egui_from_rgb`; rendering code contains no raw literals. The token set covers component kinds (`button`, `switch`, `knob`, `cv_in`, `cv_out`, `led`, `fader_led_bar`), shift groups (`shift1`-`shift4`), chrome (`accent`, `muted`, `text`, `status_bg`), viewer keys and highlights (`viewer_key`, `focus_border`, `occurrence_highlight`, `modifier_boolean`, `modifier_exact`), the four minimap signal colors, pane borders (`pane_focus_border` and `pane_unfocused_border`), picker favourites (`picker_fav_file` and `picker_fav_dir`), the graph surface (node and cluster chrome, canvas background, node fill, edge kind colors, highlight and dim tokens, per-kind node frames for controllers and jacks, the register-edge token, diff colors, and the five-stop latency ramp), the physical skeleton outline and the callout leader line, validation severity and modal chrome, the optimizer selection and weight tokens, and the optimizer-preview diff tokens (worse red, better blue).
 
 The three palettes are emitted from one macro table with a `classic, terminal, mono` column per token, so the token set cannot drift between palettes: a token added to one is a compile error in the other two. Three built-in themes ship, selected by name (case-insensitive; `-`, `_`, and space are interchangeable separators):
 
@@ -263,8 +264,11 @@ The module UI is the hardware map: a physical 1:1 faceplate model of the rack, a
 The Module UI's exploded-label reading mode (`p`): the rack shrinks to a compact
 presentation at half the whole-rack fit, centred, and every written label that has no
 in-cell layout is drawn as a large callout in the side field with a leader line back to
-its cell. It is the same rack, the same cells and the same tokens — only the scale and
-the label placement change.
+its cell, painted in the `performance_leader` token: light cyan in `classic`, chosen so a
+leader never reads as a Cyan control cable or as one of the White module outlines, and
+mid-gray in `mono`, distinct from the White headline text and the DarkGray dim chrome.
+It is the same rack, the same cells and the same tokens — only the scale and the label
+placement change.
 
 - **Zoom**: the compact rack is the half fit multiplied by the Module UI's zoom, clamped
   at the whole-rack fit, so `+`/`-` and the wheel grow it from a quarter of the pane to
@@ -415,3 +419,5 @@ Face correctness is proven by headless egui assertions: each surface's paint rou
 <!-- Last updated: 2026-11-19T13:14:10+01:00 · performance-view-and-render-metrics-cleanup: the performance view has a section of its own now — the compact rack is the half fit times the shared zoom clamped at the whole-rack fit (no pan), callouts follow that zoom up to the 2× cap times the operator's base scale (`Shift`+`+`/`-`, 5 % steps, 50–400 %, persisted as `[labels] performance_scale`), and the effective size drives placement and paint together. Typography gains the callout ladder and the scale range as explicit tokens. Nothing token-related moved otherwise: the panel-surface render metrics the crate dropped had no colour, type or spacing behind it. -->
 
 <!-- Last updated: 2026-11-19T13:45:36+01:00 · maintenance: the only change under a design surface since the 2026-11-19 performance-view pass is one attribute line in `src/gui/mod.rs` (`#[allow(unsafe_code)]` on the wgpu surface creation, part of the crate-wide `deny(unsafe_code)` rule) — no colour, type, spacing, motion or pane statement moved, so no section changed. Timestamp bumped so the derived-artifact chain stays newer than `src/`. -->
+
+<!-- Last updated: 2026-12-12T15:31:12+01:00 · maintenance: no design surface changed since the 2026-11-19 pass (`git log --oneline --since=2026-11-19T13:45:36 -- src/` is empty), but a token-diff audit against the palette table found one token the document never carried — `performance_leader` (added by `be786a8` when the performance view gained its leader line, `src/theme.rs` `performance_leader: LightCyan, Reset, Gray`, consumed by `src/gui/physical.rs`). It now appears as `colors.physical.performance-leader`, in the Theming token enumeration, and in the Performance View statement that names what paints the leader; classic is unchanged and no other colour, type, spacing, motion or pane statement moved. -->

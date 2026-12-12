@@ -15,10 +15,10 @@ egui = "0.36"
 egui-winit = "0.36"
 egui-wgpu = "0.36"
 wgpu = "30"
-egui_kittest = { version = "0.36", features = ["snapshot", "wgpu"] }
 
 [dev-dependencies]
 tempfile = "3"
+egui_kittest = { version = "0.36", features = ["snapshot", "wgpu"] }
 
 # Pedantic is the crate-wide baseline; CI promotes every warning to an error with
 # `-D warnings`. The allow-list below is the whole exception policy, kept here rather

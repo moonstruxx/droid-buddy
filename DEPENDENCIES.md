@@ -11,13 +11,13 @@ A dependency that does not ship belongs in `[dev-dependencies]`, in the `tools/`
 in the toolchain — never in `[dependencies]`. That is the same YAGNI rule as a crate with
 no consumer: a shipped crate without a runtime consumer is a defect.
 
-Measured **2026-11-19** with `cargo 1.100.0`, `cargo tree` over both manifests. The `risk`
+Measured **2026-12-11** with `cargo 1.100.0`, `cargo tree` over both manifests. The `risk`
 column is the crate's class from [`SECURITY.md`](SECURITY.md); a crate that carries another
 crate's finding reports that class. "Tree" is the number of unique packages in that crate's
 own subtree (normal edges), so the figures overlap and sum past the project total.
 
 ```
-shipped binary          314 packages (239 on normal edges)
+shipped binary          314 packages (278 on normal edges)
 tools/screenshots       296 packages (pinned to the same versions)
 ```
 
@@ -35,10 +35,6 @@ tools/screenshots       296 packages (pinned to the same versions)
 | `toml` | 0.9.12 | library | `default` (parse, display, serde, std) | 8 | none | The user stores (`config.toml`, `labels.toml`, `favourites.toml`, `plugins/*.toml`) read **and** written through `config.rs`, `store.rs`, `plugin.rs`. |
 | `color-eyre` | 0.6.5 | library | `default` (track-caller, tracing-error, capture-spantrace) | 29 | none | `main.rs`'s error result and the human-readable failure report on a bad startup; not used in the library. |
 
-`egui_kittest` is **not** in this table on purpose: it is a tool dependency that currently
-sits in `[dependencies]` by mistake (every build warns `unused dependency`). Moving it is
-`droid_tui-4fy`.
-
 ## 2. Tool dependencies — never shipped
 
 ### 2a. Test-only crates (`[dev-dependencies]`)
@@ -46,7 +42,7 @@ sits in `[dependencies]` by mistake (every build warns `unused dependency`). Mov
 | crate | version | kind | features | tree | risk | why it is here |
 |---|---|---|---|---|---|---|
 | `tempfile` | 3.27.0 | tool (test) | `default` | 9 | none | `TempDir`/`tempdir` for every test that writes a config, store, plugin or staged `.syx` file without touching the real data directory. |
-| `egui_kittest` | 0.36.1 | tool (test) | `snapshot`, `wgpu` | 168 | none | Runs a real egui frame headlessly and exposes the painted widgets through AccessKit, so the graph journeys assert `get_by_label("<circuit>")` after an input-driven repaint. Pending move: `droid_tui-4fy`. |
+| `egui_kittest` | 0.36.1 | tool (test) | `snapshot`, `wgpu` | 168 | none | Runs a real egui frame headlessly and exposes the painted widgets through AccessKit, so the graph journeys assert `get_by_label("<circuit>")` after an input-driven repaint. |
 
 ### 2b. Build-time harness (`tools/screenshots/Cargo.toml`)
 
@@ -82,7 +78,7 @@ the test suite or CI depends on them, so their absence is never a failure.
 
 ## 3. Transitive facts worth knowing
 
-- **239 packages on normal edges**, 75 more from build/dev edges (proc macros, `cc`, the
+- **278 packages on normal edges**, 36 more from build/dev edges (proc macros, `cc`, the
   test stack). Nothing here is a second GUI or a second parser.
 - **15 crate names resolve to two versions.** The clusters: Wayland/X11 (`calloop` 0.13/0.14,
   `smithay-client-toolkit` 0.19/0.20, `calloop-wayland-source`, `rustix`, `linux-raw-sys`),
@@ -131,4 +127,4 @@ dependency** (consumed only under `#[cfg(test)]`, by `tools/`, or by a developer
 above). Removals and re-classifications are subtraction only — never `cargo update`, never
 a version bump in the same change, and `Cargo.lock` may only shrink by the removed crates.
 
-<!-- Last updated: 2026-11-19 · split by kind: library dependencies (shipped) vs tool dependencies (test-only crates, the tools/screenshots harness, and the external commands/services the guardrails use, all opt-in). `egui_kittest` is listed as a tool dependency pending its move out of [dependencies] (droid_tui-4fy); the audit playbook gained the "is it shipped?" step and the re-classify verdict. Security pass carried over: `risk` column from SECURITY.md, `winit` low via the inherited unmaintained `ttf-parser`, everything else none after the rustix 1.1.6 bump; 314 packages (239 normal edges). -->
+<!-- Last updated: 2026-12-12 · `egui_kittest` moved from `[dependencies]` to `[dev-dependencies]` unchanged (droid_tui-4fy), which ends the every-build `unused dependency` warning and the "pending move" note; versions and the resolved package set are unchanged because the crate stays in the lockfile, but the edge split moved with it, so the normal-edge figure was re-measured (playbook step 4: 278 unique ids on normal edges, 314 over all edges, 36 on build/dev edges; the carried-over 239/75 pair did not reproduce). Carried over from 2026-11-19: split by kind — library dependencies (shipped) vs tool dependencies (test-only crates, the tools/screenshots harness, and the external commands/services the guardrails use, all opt-in); security pass — `risk` column from SECURITY.md, `winit` low via the inherited unmaintained `ttf-parser`, everything else none after the rustix 1.1.6 bump; 314 packages (278 normal edges, measured 2026-12-11). -->
