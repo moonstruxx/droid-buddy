@@ -1753,7 +1753,30 @@ pub(crate) fn run_iterations(
     mode: LayoutMode,
     knobs: SolveKnobs,
 ) -> usize {
-    run_iterations_with_forces(graph, positions, max_iter, active, pinned, mode, knobs)
+    run_iterations_with_forces(
+        graph,
+        positions,
+        max_iter,
+        active,
+        pinned,
+        SolveRun { mode, aspect: None },
+        knobs,
+    )
+}
+
+/// What one [`run_iterations_with_forces`] call solves: the arrangement's force
+/// model ([`LayoutMode`]) together with the pane aspect its seed ran under.
+///
+/// Bundled into one argument for the same reason as [`SolveKnobs`] and
+/// [`RunScope`] — the entry point keeps the solver's arity — and because the
+/// two travel together: the aspect only means anything to the arrangement the
+/// mode selects. `aspect: None` is the fixed pre-aspect grid.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SolveRun {
+    /// Which force model this run relaxes under.
+    pub(crate) mode: LayoutMode,
+    /// Graph-pane width : height ratio the caller's seed used, or `None`.
+    pub(crate) aspect: Option<f32>,
 }
 
 /// Core solver behind [`run_iterations`]: one force model per arrangement, both
@@ -1765,15 +1788,26 @@ pub(crate) fn run_iterations(
 /// `knobs.repulsion` scales the size-aware penetration ramp (both arrangements);
 /// `knobs.cohesion` is the force-mode per-cluster cohesion (unused in sections
 /// mode).
+///
+/// `run.aspect` is the live graph-pane width : height ratio, or `None` when no
+/// pane is laid out. In [`LayoutMode::Sections`] it reaches the slice- and
+/// hole-spring targets through [`sections_seed`]: the relaxation tethers each
+/// node toward the lane wrap the caller's seed used, so re-annealing from
+/// existing positions pulls them toward the *same* grid they were seeded on.
+/// It must therefore be the aspect the seed ran under — a different value (or
+/// `None`, the fixed [`SECTIONS_ROW_TARGET_W`] wrap) tethers the nodes to a
+/// different grid and the re-anneal latches onto that instead. Force mode
+/// ignores it; `None` reproduces the pre-aspect behaviour.
 pub(crate) fn run_iterations_with_forces(
     graph: &Graph,
     positions: &mut [(f32, f32)],
     max_iter: usize,
     active: Option<&[bool]>,
     pinned: &[usize],
-    mode: LayoutMode,
+    run: SolveRun,
     knobs: SolveKnobs,
 ) -> usize {
+    let SolveRun { mode, aspect } = run;
     run_iterations_with_aspect(
         graph,
         positions,
@@ -1781,7 +1815,7 @@ pub(crate) fn run_iterations_with_forces(
         RunScope { active, pinned },
         mode,
         knobs,
-        None,
+        aspect,
     )
 }
 

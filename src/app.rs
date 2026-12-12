@@ -3478,22 +3478,31 @@ impl App {
     /// Freezes at the energy threshold inside `run_iterations`, refits the
     /// camera, and reports `Arranged (sections)`. Silent no-op (false)
     /// without a built graph.
+    ///
+    /// One pane read serves both the sections tether targets and the camera fit
+    /// (`graph-view-aspect-and-zoom` 1.6, the 1.5 pattern): the aspect must be
+    /// the one the current positions were seeded with, so the re-anneal relaxes
+    /// toward the same lane wrap instead of the fixed 4000-unit row target.
     pub fn arrange_sections(&mut self) -> bool {
         let Some(graph) = self.graph.clone() else {
             return false;
         };
         let pins = self.pinned_indices(&graph);
         let knobs = self.sections_solve_knobs();
+        let viewport = self.live_graph_viewport();
         crate::layout::run_iterations_with_forces(
             &graph,
             &mut self.graph_positions,
             crate::layout::SOLVE_ITERATIONS,
             None,
             &pins,
-            crate::config::LayoutMode::Sections,
+            crate::layout::SolveRun {
+                mode: crate::config::LayoutMode::Sections,
+                aspect: Self::pane_aspect(viewport),
+            },
             knobs,
         );
-        self.fit_graph_camera(self.refit_viewport());
+        self.fit_graph_camera(self.refit_viewport_from(viewport));
         self.status_message = String::from("Arranged (sections)");
         true
     }
@@ -5554,7 +5563,7 @@ mod tests {
     use super::*;
     use crate::graph_group::ViewNode;
     use crate::patch::Patch;
-    use crate::test_support::rack_inventory;
+    use crate::test_support::{positions_bbox, rack_inventory};
 
     #[test]
     fn new_app_has_graph_defaults_closed() {
@@ -5714,6 +5723,81 @@ mod tests {
             None,
             "a headless rebuild must seed with no pane aspect"
         );
+    }
+
+    #[test]
+    fn arrange_sections_anneals_toward_the_live_pane_aspect_wrap() {
+        // A 500-lane patch: wide enough that the aspect-derived row target and
+        // the fixed 4000-unit target wrap it differently.
+        let mut app = App::new();
+        let patch = Patch::from_ini_file(Path::new("fixtures/own_scale.ini")).unwrap();
+        app.load_patch(patch);
+        app.open_graph();
+        app.layout_mode = crate::config::LayoutMode::Sections;
+        // Publish a graph pane at 1600x500: aspect 3.2, far from the fixed
+        // 4000-unit row target's implicit aspect.
+        let pane = app
+            .pane_holding(ViewType::Graph)
+            .expect("the open graph owns a pane");
+        app.pane_hit_rects = vec![(pane, Rect::new(0, 0, 1600, 500))];
+        let viewport = app
+            .live_graph_viewport()
+            .expect("the graph pane rect is published");
+        let aspect = App::pane_aspect(Some(viewport)).expect("1600x500 has an aspect");
+
+        let graph = app.graph.clone().expect("the graph is open");
+        let pins = app.pinned_indices(&graph);
+        let knobs = app.sections_solve_knobs();
+        let seeded = crate::layout::solve_sections(&graph, &pins, knobs, Some(aspect));
+        let fixed = crate::layout::solve_sections(&graph, &pins, knobs, None);
+
+        // The fixture must actually wrap differently under the two targets, or
+        // a re-anneal could not tell them apart and the test is vacuous.
+        assert_ne!(
+            row_bands(&seeded),
+            row_bands(&fixed),
+            "the fixture must wrap under the pane aspect and not the fixed target"
+        );
+
+        app.graph_positions.clone_from(&seeded);
+        reset_viewport_reads();
+        assert!(app.arrange_sections(), "a built graph re-anneals");
+        assert_eq!(
+            viewport_reads(),
+            1,
+            "one pane_hit_rects read serves the tethers and the camera fit"
+        );
+
+        let re_annealed = &app.graph_positions;
+        assert_eq!(
+            row_bands(re_annealed),
+            row_bands(&seeded),
+            "the re-anneal must stay on the aspect-seeded wrap"
+        );
+        assert_ne!(
+            row_bands(re_annealed),
+            row_bands(&fixed),
+            "the re-anneal must not fall back to the 4000-unit wrap"
+        );
+        let (seeded_w, seeded_h) = positions_bbox(&seeded);
+        let (re_w, re_h) = positions_bbox(re_annealed);
+        assert!(
+            (re_w - seeded_w).abs() < seeded_w * 0.01 && (re_h - seeded_h).abs() < seeded_h * 0.01,
+            "the re-annealed bounding box {re_w} x {re_h} must match the aspect-seeded {seeded_w} x {seeded_h}"
+        );
+    }
+
+    /// Row bands a solved sections layout occupies: the number of distinct
+    /// wrapped rows, read from the positions' y values (row bands are separated
+    /// by `SECTIONS_ROW_GAP` plus a lane's stacked height).
+    fn row_bands(positions: &[(f32, f32)]) -> usize {
+        let mut bands: Vec<i32> = positions
+            .iter()
+            .map(|&(_, y)| (y / 100.0).round() as i32)
+            .collect();
+        bands.sort_unstable();
+        bands.dedup();
+        bands.len()
     }
 
     #[test]
