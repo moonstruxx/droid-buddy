@@ -1057,7 +1057,7 @@ fn regression_solver_single_axis_on_real_multi_banner_patch() {
         "chain should be spec-scale, got {} nodes",
         graph.nodes.len()
     );
-    let positions = solve(&graph, &[], SolveKnobs::default());
+    let positions = solve(&graph, &[], SolveKnobs::default(), None);
     for (x, y) in &positions {
         assert!(x.is_finite() && y.is_finite(), "non-finite position");
     }
@@ -1073,7 +1073,7 @@ fn regression_solver_single_axis_on_real_multi_banner_patch() {
     // layer (70 layers here → 70 × 80 = 5,600, bounded by 8,400 = × 1.5) instead
     // of tracking the raw depth value. The aliased fixture above measured
     // 403,040 — 48× the bound — which is what the guard catches.
-    let seed = seed_positions(&graph);
+    let seed = seed_positions(&graph, None);
     let (seed_w, _) = positions_bbox(&seed);
     assert!(
         seed_w <= 8_400.0,
@@ -1088,7 +1088,7 @@ fn regression_solver_spring_dominance_on_real_cable_chain() {
     // isolated controller node. Spring attraction must keep cable-connected
     // circuits nearer each other than unconnected pairs settle.
     let (_, graph) = crate::test_support::fixture_patch_and_graph("graph_edge_kinds.ini");
-    let positions = solve(&graph, &[], SolveKnobs::default());
+    let positions = solve(&graph, &[], SolveKnobs::default(), None);
     let n = graph.nodes.len();
     let edge_pairs: Vec<(usize, usize)> = graph
         .edges
@@ -1151,7 +1151,7 @@ fn regression_solver_cluster_cohesion_on_real_banner_groups() {
         members.len() >= 2,
         "Mixer cluster should have multiple members"
     );
-    let positions = solve(&graph, &[], SolveKnobs::default());
+    let positions = solve(&graph, &[], SolveKnobs::default(), None);
     let xs: Vec<f32> = members.iter().map(|&i| positions[i].0).collect();
     let ys: Vec<f32> = members.iter().map(|&i| positions[i].1).collect();
     let min_x = xs.iter().copied().fold(f32::INFINITY, f32::min);
@@ -1186,15 +1186,15 @@ fn regression_solver_pinned_tip_stays_fixed_on_real_patch() {
 
     // Pinned through a full solve: the tip never leaves its seed (the fixed
     // anchor) while the other nodes settle.
-    let seed = seed_positions(&graph);
-    let positions = solve(&graph, &[tip], SolveKnobs::default());
+    let seed = seed_positions(&graph, None);
+    let positions = solve(&graph, &[tip], SolveKnobs::default(), None);
     assert_eq!(
         positions[tip], seed[tip],
         "pinned tip moved during full solve"
     );
 
     // Unpinned, the tip re-flows under the forces.
-    let free = solve(&graph, &[], SolveKnobs::default());
+    let free = solve(&graph, &[], SolveKnobs::default(), None);
     assert_ne!(
         free[tip], seed[tip],
         "unpinned tip should re-flow off its seed"
@@ -3492,7 +3492,7 @@ fn sections_clusters(fixture: &str) -> (App, Vec<SectionsCluster>) {
         .expect("open_graph builds a graph")
         .clone();
     let positions = app.graph_positions.clone();
-    let slots = crate::layout::seed_positions_sections(&graph);
+    let slots = crate::layout::seed_positions_sections(&graph, None);
 
     let mut clusters = Vec::new();
     for (cluster_index, cluster) in graph.clusters.iter().enumerate() {
@@ -3705,8 +3705,8 @@ fn regression_sections_mode_clusters_around_section_holes() {
         section_k: triple.2,
         ..Default::default()
     };
-    let first = crate::layout::solve_sections(&graph, &pins, knobs);
-    let second = crate::layout::solve_sections(&graph, &pins, knobs);
+    let first = crate::layout::solve_sections(&graph, &pins, knobs, None);
+    let second = crate::layout::solve_sections(&graph, &pins, knobs, None);
     assert_eq!(
         first, second,
         "solving one graph twice under one force triple must be deterministic"

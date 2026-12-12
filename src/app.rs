@@ -9,6 +9,16 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+thread_local! {
+    /// Aspect the rebuild path last handed to the layout solver
+    /// (`graph-view-aspect-and-zoom` 1.5 test seam).
+    static LAST_SOLVER_ASPECT: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+    /// `live_graph_viewport` reads on this test thread: proves one pane read
+    /// serves both the seed aspect and the camera fit.
+    static LIVE_VIEWPORT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// File name of the per-patch label store inside the platform data directory.
 const LABELS_FILE_NAME: &str = "labels.toml";
 
@@ -1004,6 +1014,13 @@ pub struct App {
     /// terminal tile node highlight. Lives here, not in the window, so selection
     /// survives surface switches and a window close.
     pub selected_circuit: Option<NodeId>,
+    /// The committed graph node selection, in scene order and deduplicated
+    /// (graph-view-aspect-and-zoom 2.0): the window's retained marquee set
+    /// resolved to model ids, so a rebuild that reorders nodes cannot leave a
+    /// stale scene index behind. The primary node stays in
+    /// [`Self::selected_circuit`]. Presentation state of the graph surface:
+    /// cleared with it and on patch load, filtered to the nodes a rebuild kept.
+    pub graph_selection: Vec<NodeId>,
     /// Raw vs prettified rendering for the source pane. Defaults to Raw.
     pub source_view_mode: SourceViewMode,
     /// Index into `occurrences_for(selected_component)` for Up/Down/Home/End
@@ -1293,6 +1310,73 @@ pub struct App {
     pub upload_send: Option<UploadSend>,
 }
 
+/// Minimum world span [`GraphCamera::fit_to_world_with_nodes`] frames — the
+/// `MIN_SPAN` degenerate guard the minimap region zoom and the zoom-to-selection
+/// fit both go through. Read back from the fit itself (a zero-extent rect on a
+/// unit viewport fits to `1 / floor`) instead of restating the literal in a
+/// second constant that could drift from the fit it is meant to mirror.
+fn graph_min_fit_span() -> f32 {
+    let probe = GraphCamera::fit_to_world_with_nodes(
+        WorldBounds {
+            min_x: 0.0,
+            min_y: 0.0,
+            max_x: 0.0,
+            max_y: 0.0,
+        },
+        (0.0, 0.0),
+        (1.0, 1.0),
+        0.0,
+    );
+    1.0 / probe.zoom
+}
+
+/// World rect `(min_x, min_y, max_x, max_y)` framing `selection`
+/// (graph-view-aspect-and-zoom 2.2/D4): the union of the selected nodes' world
+/// bodies, padded by `margin` on every side, then floored per axis at
+/// [`graph_min_fit_span`] so it can never name a span the camera fit refuses to
+/// frame. `None` when nothing in `selection` resolves to a placed node, so a
+/// caller never frames an invented rect. Pure: the camera fit is task 2.3's job,
+/// so nothing here touches the camera, positions or pins.
+fn selection_world_rect(
+    graph: &Graph,
+    positions: &[(f32, f32)],
+    sizes: &[(f32, f32)],
+    selection: &[NodeId],
+    margin: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (i, node) in graph.nodes.iter().enumerate() {
+        if !selection.contains(&node.id) {
+            continue;
+        }
+        let (Some(&(x, y)), Some(&(w, h))) = (positions.get(i), sizes.get(i)) else {
+            continue;
+        };
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x + w);
+        max_y = max_y.max(y + h);
+    }
+    if !min_x.is_finite() || !min_y.is_finite() {
+        return None;
+    }
+    let (min_x, min_y) = (min_x - margin, min_y - margin);
+    let (max_x, max_y) = (max_x + margin, max_y + margin);
+    let floor = graph_min_fit_span();
+    let span_x = (max_x - min_x).max(floor);
+    let span_y = (max_y - min_y).max(floor);
+    let (cx, cy) = (f32::midpoint(min_x, max_x), f32::midpoint(min_y, max_y));
+    Some((
+        cx - span_x / 2.0,
+        cy - span_y / 2.0,
+        cx + span_x / 2.0,
+        cy + span_y / 2.0,
+    ))
+}
+
 impl App {
     pub fn new() -> Self {
         // Session-only force knobs (design D6/D7): the solver's own knob tuple
@@ -1337,6 +1421,7 @@ impl App {
             prefix: None,
             selected_component: None,
             selected_circuit: None,
+            graph_selection: Vec::new(),
             source_view_mode: SourceViewMode::Raw,
             occurrence_cursor: 0,
             source_scroll: 0,
@@ -2001,15 +2086,18 @@ impl App {
         if let Some(state) = self.optimizer.as_mut() {
             state.previewing = Some(idx);
         }
-        self.rebuild_graph();
+        // One pane read serves both the seed aspect and the camera fit
+        // (graph-view-aspect-and-zoom 1.5).
+        let viewport = self.live_graph_viewport();
+        self.rebuild_graph_from_viewport(viewport);
         // Refresh the view: refit the camera to the re-solved layout so the
         // reorder is visible without requiring a click (the graph camera was
         // stale after the rebuild). Unconditional against the live pane rect
         // (graph-arrange-cycle 1.2): the optimizer reshuffle can leave the
-        // published canvas stale/`None`, so `refit_viewport` prefers the live
-        // `pane_hit_rects` geometry and never skips.
+        // published canvas stale/`None`, so the fit falls back to it and never
+        // skips.
         if self.graph.is_some() {
-            self.fit_graph_camera(self.refit_viewport());
+            self.fit_graph_camera(self.refit_viewport_from(viewport));
         }
         // Cross-view focus (optimizer-click-focus): select the first node whose
         // forward-loop latency changed, so the source pane jumps to it and the
@@ -3102,6 +3190,12 @@ impl App {
     /// Minimum pointer hit size for graph nodes (task 3.1): a node whose drawn
     /// frame is only a few pixels stays selectable.
     pub const GRAPH_MIN_HIT_PX: f32 = 12.0;
+    /// World-space margin padded around the committed graph selection before
+    /// the zoom-to-selection fit frames it (graph-view-aspect-and-zoom 2.2/D4),
+    /// consumed by [`Self::graph_selection_world_rect`]. World units, not
+    /// pixels, so the breathing room scales with the node bodies under the
+    /// camera zoom instead of staying a fixed pixel inset.
+    pub const GRAPH_SELECTION_MARGIN: f32 = 60.0;
 
     /// The graph canvas centre in world coordinates, for anchoring zoom. Falls
     /// back to the world origin when the canvas size has not been published.
@@ -3216,12 +3310,67 @@ impl App {
         (max_w, max_h)
     }
 
+    /// World rect `(min_x, min_y, max_x, max_y)` framing the committed graph
+    /// selection (graph-view-aspect-and-zoom 2.2/D4), built from
+    /// [`crate::layout::node_world_sizes`] so the frames match the bodies the
+    /// solver reserved, padded by [`Self::GRAPH_SELECTION_MARGIN`]. `None`
+    /// without a graph or when no selected node still exists. A pure read: it
+    /// plans the fit task 2.3 performs and moves no camera, position or pin.
+    pub fn graph_selection_world_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        let graph = self.graph.as_ref()?;
+        let sizes = crate::layout::node_world_sizes(graph);
+        selection_world_rect(
+            graph,
+            &self.graph_positions,
+            &sizes,
+            &self.graph_selection,
+            Self::GRAPH_SELECTION_MARGIN,
+        )
+    }
+
+    /// Frame the committed graph selection (graph-view-aspect-and-zoom 2.3/D4):
+    /// fit the camera to [`Self::graph_selection_world_rect`] through the same
+    /// `GraphCamera::fit_to_world_with_nodes` the minimap region zoom uses,
+    /// against the live pane, and latch the fitted zoom preset. `false` (no
+    /// camera move) when there is no frameable selection, so the caller owns the
+    /// no-op wording. The rect already spans whole node bodies plus the margin,
+    /// so the node extent passed to the fit is `(0, 0)` and the frame is exactly
+    /// that rect. Positions, pins and the selection are untouched.
+    pub fn fit_graph_camera_to_selection(&mut self) -> bool {
+        let Some((min_x, min_y, max_x, max_y)) = self.graph_selection_world_rect() else {
+            return false;
+        };
+        let viewport = self.refit_viewport();
+        self.graph_camera = Some(GraphCamera::fit_to_world_with_nodes(
+            WorldBounds {
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+            },
+            (0.0, 0.0),
+            viewport,
+            0.0,
+        ));
+        // The bookkeeping `fit_graph_camera` does for a fit: latch the preset onto
+        // the fitted zoom and re-publish the viewport that was framed.
+        self.graph_zoom_preset = Self::GRAPH_ZOOM_FIT_INDEX as u8;
+        self.graph_canvas_px = Some(viewport);
+        self.status_message = format!(
+            "Graph zoom {:.0}%",
+            Self::GRAPH_ZOOM_PRESETS[Self::GRAPH_ZOOM_FIT_INDEX] * 100.0
+        );
+        true
+    }
+
     /// Live viewport of the graph pane in pixels (graph-arrange-cycle 1.2):
     /// the class-layout pane currently holding the Graph view, sized from the
     /// per-frame published `pane_hit_rects` (ADR 35 single source) — never the
     /// possibly-stale `graph_canvas_px`. `None` when no pane holds the graph
     /// or geometry was never published (headless/tests).
     fn live_graph_viewport(&self) -> Option<(f32, f32)> {
+        #[cfg(test)]
+        LIVE_VIEWPORT_READS.with(|reads| reads.set(reads.get() + 1));
         let id = self.pane_holding(ViewType::Graph)?;
         let (_, rect) = self.pane_hit_rects.iter().find(|(pid, _)| *pid == id)?;
         if rect.width == 0 || rect.height == 0 {
@@ -3230,14 +3379,30 @@ impl App {
         Some((f32::from(rect.width), f32::from(rect.height)))
     }
 
+    /// The scalar the layout seed consumes from the pane
+    /// (`graph-view-aspect-and-zoom` D1): the live pane's width : height
+    /// ratio, converted here so `layout.rs` only ever sees an aspect and never
+    /// a pixel rect. `None` (no pane holds the graph: headless, tests, graph
+    /// not laid out) stays `None`, which keeps the solver's fixed fallback.
+    fn pane_aspect(viewport: Option<(f32, f32)>) -> Option<f32> {
+        viewport
+            .filter(|&(_, height)| height > 0.0)
+            .map(|(width, height)| width / height)
+    }
+
+    /// Same fallback chain as [`Self::refit_viewport`], over a pane rect the
+    /// caller already fetched (`graph-view-aspect-and-zoom` 1.5): the single
+    /// `pane_hit_rects` read then serves both the seed aspect and this fit.
+    fn refit_viewport_from(&self, viewport: Option<(f32, f32)>) -> (f32, f32) {
+        viewport.or(self.graph_canvas_px).unwrap_or((1280.0, 800.0))
+    }
+
     /// Viewport the next graph refit must frame (graph-arrange-cycle 1.2):
     /// the live pane rect when a graph pane is laid out, else the last
     /// published canvas size, else a sane default so a refit never silently
     /// skips (the optimizer reshuffle can leave the canvas stale/`None`).
     fn refit_viewport(&self) -> (f32, f32) {
-        self.live_graph_viewport()
-            .or(self.graph_canvas_px)
-            .unwrap_or((1280.0, 800.0))
+        self.refit_viewport_from(self.live_graph_viewport())
     }
 
     /// Apply the active arrangement and cycle to the next one
@@ -3274,8 +3439,11 @@ impl App {
             (crate::config::LayoutMode::Force, _) => "force",
             (crate::config::LayoutMode::Sections, _) => "sections",
         };
-        self.rebuild_graph();
-        self.fit_graph_camera(self.refit_viewport());
+        // One pane read serves both the seed aspect and the camera fit
+        // (graph-view-aspect-and-zoom 1.5).
+        let viewport = self.live_graph_viewport();
+        self.rebuild_graph_from_viewport(viewport);
+        self.fit_graph_camera(self.refit_viewport_from(viewport));
         (self.layout_mode, self.layout_ordering) = match (self.layout_mode, self.layout_ordering) {
             (crate::config::LayoutMode::Column, crate::config::LayoutOrdering::Strict) => (
                 crate::config::LayoutMode::Column,
@@ -3310,22 +3478,31 @@ impl App {
     /// Freezes at the energy threshold inside `run_iterations`, refits the
     /// camera, and reports `Arranged (sections)`. Silent no-op (false)
     /// without a built graph.
+    ///
+    /// One pane read serves both the sections tether targets and the camera fit
+    /// (`graph-view-aspect-and-zoom` 1.6, the 1.5 pattern): the aspect must be
+    /// the one the current positions were seeded with, so the re-anneal relaxes
+    /// toward the same lane wrap instead of the fixed 4000-unit row target.
     pub fn arrange_sections(&mut self) -> bool {
         let Some(graph) = self.graph.clone() else {
             return false;
         };
         let pins = self.pinned_indices(&graph);
         let knobs = self.sections_solve_knobs();
+        let viewport = self.live_graph_viewport();
         crate::layout::run_iterations_with_forces(
             &graph,
             &mut self.graph_positions,
             crate::layout::SOLVE_ITERATIONS,
             None,
             &pins,
-            crate::config::LayoutMode::Sections,
+            crate::layout::SolveRun {
+                mode: crate::config::LayoutMode::Sections,
+                aspect: Self::pane_aspect(viewport),
+            },
             knobs,
         );
-        self.fit_graph_camera(self.refit_viewport());
+        self.fit_graph_camera(self.refit_viewport_from(viewport));
         self.status_message = String::from("Arranged (sections)");
         true
     }
@@ -3343,8 +3520,16 @@ impl App {
             return false;
         };
         let pins = self.pinned_indices(&graph);
-        self.graph_positions = crate::layout::solve(&graph, &pins, self.force_solve_knobs());
-        self.fit_graph_camera(self.refit_viewport());
+        // One pane read serves both the seed aspect and the camera fit
+        // (graph-view-aspect-and-zoom 1.5).
+        let viewport = self.live_graph_viewport();
+        self.graph_positions = crate::layout::solve(
+            &graph,
+            &pins,
+            self.force_solve_knobs(),
+            Self::pane_aspect(viewport),
+        );
+        self.fit_graph_camera(self.refit_viewport_from(viewport));
         self.status_message = String::from("Arranged (force)");
         true
     }
@@ -3941,8 +4126,20 @@ impl App {
     /// (graph-column-layout D5): column mode places nodes via
     /// `layout::solve_columns` (width-aware, deterministic, no force
     /// relaxation; pins are fixed-position anchors, design D6), force mode
-    /// runs the spring solver with the current pins and tension.
-    fn solve_graph_positions(&self, g: &Graph, pins: &[usize]) -> Vec<(f32, f32)> {
+    /// runs the spring solver with the current pins and tension, sections mode
+    /// the joint black-hole solver.
+    ///
+    /// `aspect` is the live graph-pane width : height ratio, or `None` when no
+    /// pane holds the graph (`graph-view-aspect-and-zoom` D1). It reaches the
+    /// force and sections seeds; the column arrangement does not consume it.
+    fn solve_graph_positions(
+        &self,
+        g: &Graph,
+        pins: &[usize],
+        aspect: Option<f32>,
+    ) -> Vec<(f32, f32)> {
+        #[cfg(test)]
+        LAST_SOLVER_ASPECT.with(|slot| slot.set(aspect));
         match self.layout_mode {
             crate::config::LayoutMode::Column => {
                 // Pins anchor by circuit identity (graph-arrange-cycle 1.1):
@@ -3970,9 +4167,11 @@ impl App {
                     &anchored,
                 )
             }
-            crate::config::LayoutMode::Force => layout::solve(g, pins, self.force_solve_knobs()),
+            crate::config::LayoutMode::Force => {
+                layout::solve(g, pins, self.force_solve_knobs(), aspect)
+            }
             crate::config::LayoutMode::Sections => {
-                layout::solve_sections(g, pins, self.sections_solve_knobs())
+                layout::solve_sections(g, pins, self.sections_solve_knobs(), aspect)
             }
         }
     }
@@ -4172,7 +4371,13 @@ impl App {
     /// solve: an open seeds it so it never drifts (design D3), a rebuild must
     /// not, so an explicit unpin of the tip survives until the next open
     /// (design D7). Otherwise the two paths are the same build-and-solve.
-    fn build_and_solve_graph(&mut self, seed_tip: bool) -> (Option<Graph>, Vec<(f32, f32)>) {
+    /// `aspect` is the live graph-pane aspect the seed consumes, or `None`
+    /// when no pane holds the graph (`graph-view-aspect-and-zoom` 1.5).
+    fn build_and_solve_graph(
+        &mut self,
+        seed_tip: bool,
+        aspect: Option<f32>,
+    ) -> (Option<Graph>, Vec<(f32, f32)>) {
         let graph = match &self.patch {
             Some(patch) => {
                 let clusters = clusters_from_patch(patch);
@@ -4191,7 +4396,7 @@ impl App {
                     self.seed_tip_pin(g);
                 }
                 let pins = self.pinned_indices(g);
-                self.solve_graph_positions(g, &pins)
+                self.solve_graph_positions(g, &pins, aspect)
             }
             None => Vec::new(),
         };
@@ -4199,9 +4404,13 @@ impl App {
     }
 
     pub fn build_graph_state(&mut self) {
-        let (graph, positions) = self.build_and_solve_graph(true);
+        let aspect = Self::pane_aspect(self.live_graph_viewport());
+        let (graph, positions) = self.build_and_solve_graph(true, aspect);
         self.graph = graph;
         self.graph_positions = positions;
+        // A fresh solve is a new graph: keep only committed-selection ids it
+        // still holds (graph-view-aspect-and-zoom 2.0).
+        self.retain_graph_selection();
         // The grouping answer is derived from this graph and these positions, so
         // a solve invalidates it (this covers `open_graph` and `place_view`).
         self.invalidate_grouped_view();
@@ -4310,15 +4519,31 @@ impl App {
         self.hovered_graph_node = None;
         self.hovered_group = None;
         self.minimap_drag = None;
+        // The committed selection is presentation state of the surface that just
+        // went away (graph-view-aspect-and-zoom 2.0); `selected_circuit` survives.
+        self.graph_selection.clear();
     }
 
     /// Rebuild the graph from the current patch without closing the graph
     /// pane. Used after a per-circuit toggle so the renderer reflects the new
     /// disabled state while staying on the surface.
     pub fn rebuild_graph(&mut self) {
-        let (graph, positions) = self.build_and_solve_graph(false);
+        let viewport = self.live_graph_viewport();
+        self.rebuild_graph_from_viewport(viewport);
+    }
+
+    /// [`Self::rebuild_graph`] over a pane rect the caller already fetched, so
+    /// the seed aspect and a following camera fit share one `pane_hit_rects`
+    /// read (`graph-view-aspect-and-zoom` 1.5). `None` (no graph pane) keeps
+    /// the headless seed.
+    fn rebuild_graph_from_viewport(&mut self, viewport: Option<(f32, f32)>) {
+        let (graph, positions) = self.build_and_solve_graph(false, Self::pane_aspect(viewport));
         self.graph = graph;
         self.graph_positions = positions;
+        // The committed selection names nodes of the graph that was just
+        // replaced: ids still present survive a reorder, removed ones cannot
+        // (graph-view-aspect-and-zoom 2.0).
+        self.retain_graph_selection();
         // A rebuild is a new graph and a new solve: the cached grouping names
         // nodes that no longer line up.
         self.invalidate_grouped_view();
@@ -4544,7 +4769,7 @@ impl App {
         else {
             return;
         };
-        let sub_pos = crate::layout::solve(&subset, &pins, self.force_solve_knobs());
+        let sub_pos = crate::layout::solve(&subset, &pins, self.force_solve_knobs(), None);
         let mut positions = vec![(0.0, 0.0); self.graph.as_ref().map_or(0, |g| g.nodes.len())];
         for (pi, &fi) in self.dependency_nodes.iter().enumerate() {
             positions[fi] = sub_pos[pi];
@@ -4613,7 +4838,7 @@ impl App {
         else {
             return;
         };
-        let sub_pos = crate::layout::solve(&subset, &pins, self.force_solve_knobs());
+        let sub_pos = crate::layout::solve(&subset, &pins, self.force_solve_knobs(), None);
         let mut positions = vec![(0.0, 0.0); self.graph.as_ref().map_or(0, |g| g.nodes.len())];
         for (pi, &fi) in self.influence_nodes.iter().enumerate() {
             positions[fi] = sub_pos[pi];
@@ -4661,6 +4886,8 @@ impl App {
         self.minimap_drag = None;
         self.hovered_graph_node = None;
         self.hovered_group = None;
+        // The committed selection names nodes of the previous patch's graph.
+        self.graph_selection.clear();
         self.graph_camera = None;
         self.graph_zoom_preset = Self::GRAPH_ZOOM_FIT_INDEX as u8;
         self.graph_canvas_px = None;
@@ -4733,7 +4960,8 @@ impl App {
             );
             self.seed_tip_pin(&graph);
             let pins = self.pinned_indices(&graph);
-            let positions = self.solve_graph_positions(&graph, &pins);
+            let aspect = Self::pane_aspect(self.live_graph_viewport());
+            let positions = self.solve_graph_positions(&graph, &pins, aspect);
             self.graph = Some(graph);
             self.graph_positions = positions;
             self.graph_drag = None;
@@ -4804,7 +5032,7 @@ impl App {
             .filter(|(_, &fi)| self.pinned.contains(&graph.nodes[fi].id))
             .map(|(pi, _)| pi)
             .collect();
-        let positions = crate::layout::solve(&subset, &pins, self.force_solve_knobs());
+        let positions = crate::layout::solve(&subset, &pins, self.force_solve_knobs(), None);
         self.influence_subset = Some(InfluenceSubset {
             nodes: members,
             edges,
@@ -5119,6 +5347,28 @@ impl App {
         self.selected_circuit.as_ref()
     }
 
+    /// Replace the committed graph node selection (see [`Self::graph_selection`]).
+    pub fn set_graph_selection(&mut self, nodes: Vec<NodeId>) {
+        self.graph_selection = nodes;
+    }
+
+    /// The committed graph node selection, in scene order (see
+    /// [`Self::graph_selection`]).
+    pub fn graph_selection(&self) -> &[NodeId] {
+        &self.graph_selection
+    }
+
+    /// Drop committed-selection entries whose node the current graph no longer
+    /// holds (graph-view-aspect-and-zoom 2.0). Ids are stored rather than scene
+    /// indices, so a rebuild that only reorders nodes keeps the selection; a
+    /// node the rebuild removed cannot be framed and leaves.
+    fn retain_graph_selection(&mut self) {
+        let present: Vec<NodeId> = self.graph.as_ref().map_or_else(Vec::new, |graph| {
+            graph.nodes.iter().map(|node| node.id.clone()).collect()
+        });
+        self.graph_selection.retain(|id| present.contains(id));
+    }
+
     /// Global hardware-component indices belonging to the selected circuit's
     /// section, for the panel hardware highlight. Empty when nothing is
     /// selected or the section cannot be resolved. Reuses the hover emphasis
@@ -5313,7 +5563,7 @@ mod tests {
     use super::*;
     use crate::graph_group::ViewNode;
     use crate::patch::Patch;
-    use crate::test_support::rack_inventory;
+    use crate::test_support::{positions_bbox, rack_inventory};
 
     #[test]
     fn new_app_has_graph_defaults_closed() {
@@ -5433,6 +5683,146 @@ mod tests {
         assert!(!app.graph_settle_pending, "rebuilds stay instant");
         assert!(app.graph_settle.is_none(), "a running settle is dropped");
         assert_eq!(app.graph_display_positions(), app.graph_positions);
+    }
+
+    // ---- graph-view-aspect-and-zoom 1.5: the pane aspect crosses once -------
+
+    fn last_solver_aspect() -> Option<f32> {
+        LAST_SOLVER_ASPECT.with(std::cell::Cell::get)
+    }
+
+    fn viewport_reads() -> usize {
+        LIVE_VIEWPORT_READS.with(std::cell::Cell::get)
+    }
+
+    fn reset_viewport_reads() {
+        LIVE_VIEWPORT_READS.with(|reads| reads.set(0));
+    }
+
+    #[test]
+    fn pane_aspect_is_the_pane_width_over_height() {
+        assert_eq!(App::pane_aspect(None), None);
+        assert_eq!(App::pane_aspect(Some((900.0, 300.0))), Some(3.0));
+        assert_eq!(
+            App::pane_aspect(Some((400.0, 0.0))),
+            None,
+            "a zero-height pane has no aspect"
+        );
+    }
+
+    #[test]
+    fn rebuild_without_a_graph_pane_hands_the_solver_no_aspect() {
+        let mut app = app_with_open_graph();
+        assert!(
+            app.live_graph_viewport().is_none(),
+            "no pane rect was ever published"
+        );
+        app.rebuild_graph();
+        assert_eq!(
+            last_solver_aspect(),
+            None,
+            "a headless rebuild must seed with no pane aspect"
+        );
+    }
+
+    #[test]
+    fn arrange_sections_anneals_toward_the_live_pane_aspect_wrap() {
+        // A 500-lane patch: wide enough that the aspect-derived row target and
+        // the fixed 4000-unit target wrap it differently.
+        let mut app = App::new();
+        let patch = Patch::from_ini_file(Path::new("fixtures/own_scale.ini")).unwrap();
+        app.load_patch(patch);
+        app.open_graph();
+        app.layout_mode = crate::config::LayoutMode::Sections;
+        // Publish a graph pane at 1600x500: aspect 3.2, far from the fixed
+        // 4000-unit row target's implicit aspect.
+        let pane = app
+            .pane_holding(ViewType::Graph)
+            .expect("the open graph owns a pane");
+        app.pane_hit_rects = vec![(pane, Rect::new(0, 0, 1600, 500))];
+        let viewport = app
+            .live_graph_viewport()
+            .expect("the graph pane rect is published");
+        let aspect = App::pane_aspect(Some(viewport)).expect("1600x500 has an aspect");
+
+        let graph = app.graph.clone().expect("the graph is open");
+        let pins = app.pinned_indices(&graph);
+        let knobs = app.sections_solve_knobs();
+        let seeded = crate::layout::solve_sections(&graph, &pins, knobs, Some(aspect));
+        let fixed = crate::layout::solve_sections(&graph, &pins, knobs, None);
+
+        // The fixture must actually wrap differently under the two targets, or
+        // a re-anneal could not tell them apart and the test is vacuous.
+        assert_ne!(
+            row_bands(&seeded),
+            row_bands(&fixed),
+            "the fixture must wrap under the pane aspect and not the fixed target"
+        );
+
+        app.graph_positions.clone_from(&seeded);
+        reset_viewport_reads();
+        assert!(app.arrange_sections(), "a built graph re-anneals");
+        assert_eq!(
+            viewport_reads(),
+            1,
+            "one pane_hit_rects read serves the tethers and the camera fit"
+        );
+
+        let re_annealed = &app.graph_positions;
+        assert_eq!(
+            row_bands(re_annealed),
+            row_bands(&seeded),
+            "the re-anneal must stay on the aspect-seeded wrap"
+        );
+        assert_ne!(
+            row_bands(re_annealed),
+            row_bands(&fixed),
+            "the re-anneal must not fall back to the 4000-unit wrap"
+        );
+        let (seeded_w, seeded_h) = positions_bbox(&seeded);
+        let (re_w, re_h) = positions_bbox(re_annealed);
+        assert!(
+            (re_w - seeded_w).abs() < seeded_w * 0.01 && (re_h - seeded_h).abs() < seeded_h * 0.01,
+            "the re-annealed bounding box {re_w} x {re_h} must match the aspect-seeded {seeded_w} x {seeded_h}"
+        );
+    }
+
+    /// Row bands a solved sections layout occupies: the number of distinct
+    /// wrapped rows, read from the positions' y values (row bands are separated
+    /// by `SECTIONS_ROW_GAP` plus a lane's stacked height).
+    fn row_bands(positions: &[(f32, f32)]) -> usize {
+        let mut bands: Vec<i32> = positions
+            .iter()
+            .map(|&(_, y)| (y / 100.0).round() as i32)
+            .collect();
+        bands.sort_unstable();
+        bands.dedup();
+        bands.len()
+    }
+
+    #[test]
+    fn apply_arrangement_reads_the_pane_rect_once_for_seed_and_fit() {
+        let mut app = app_with_open_graph();
+        app.layout_mode = crate::config::LayoutMode::Force;
+        app.refresh_hit_geometry(Rect::new(0, 0, 1200, 600));
+        let pane = app
+            .live_graph_viewport()
+            .expect("the graph pane is laid out");
+        let expected = pane.0 / pane.1;
+        reset_viewport_reads();
+
+        assert!(app.apply_arrangement(), "a built graph re-arranges");
+
+        assert_eq!(
+            viewport_reads(),
+            1,
+            "one pane_hit_rects read serves the seed aspect and the camera fit"
+        );
+        let got = last_solver_aspect().expect("the solver received the pane aspect");
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "the solver saw the live pane aspect {expected}, got {got}"
+        );
     }
 
     #[test]
@@ -5672,6 +6062,100 @@ mod tests {
         let cam = app.graph_camera.unwrap();
         assert_eq!(cam.pan, (7.0, 8.0));
         assert_eq!(cam.zoom, 1.5);
+    }
+
+    // ---- graph-view-aspect-and-zoom 2.2: selection → world rect ------------
+
+    #[test]
+    fn graph_selection_world_rect_unions_bodies_and_pads_the_margin() {
+        let mut app = app_with_open_graph();
+        let graph = app.graph.as_ref().expect("graph open");
+        let node_count = graph.nodes.len();
+        let ids: Vec<NodeId> = graph.nodes.iter().take(3).map(|n| n.id.clone()).collect();
+        let sizes = crate::layout::node_world_sizes(graph);
+        let mut positions = vec![(0.0, 0.0); node_count];
+        positions[1] = (100.0, 50.0);
+        positions[2] = (0.0, 200.0);
+        app.graph_positions = positions;
+        app.set_graph_selection(ids);
+
+        let (min_x, min_y, max_x, max_y) = app
+            .graph_selection_world_rect()
+            .expect("three placed nodes frame");
+
+        let margin = App::GRAPH_SELECTION_MARGIN;
+        // Node positions are top-left corners, so the union adds each body's size.
+        let union_max_x = sizes[0].0.max(100.0 + sizes[1].0).max(sizes[2].0);
+        let union_max_y = sizes[0].1.max(50.0 + sizes[1].1).max(200.0 + sizes[2].1);
+        assert!(
+            (min_x - (-margin)).abs() < 1e-3,
+            "x min padded by the margin: {min_x}"
+        );
+        assert!(
+            (min_y - (-margin)).abs() < 1e-3,
+            "y min padded by the margin: {min_y}"
+        );
+        assert!(
+            (max_x - (union_max_x + margin)).abs() < 1e-3,
+            "x max padded by the margin: {max_x}"
+        );
+        assert!(
+            (max_y - (union_max_y + margin)).abs() < 1e-3,
+            "y max padded by the margin: {max_y}"
+        );
+        assert!(
+            (max_x - min_x - (union_max_x + 2.0 * margin)).abs() < 1e-3,
+            "the margin widens x on both sides"
+        );
+        assert!(
+            (max_y - min_y - (union_max_y + 2.0 * margin)).abs() < 1e-3,
+            "the margin widens y on both sides"
+        );
+    }
+
+    #[test]
+    fn graph_selection_world_rect_clamps_to_the_fit_floor() {
+        let app = app_with_open_graph();
+        let graph = app.graph.as_ref().expect("graph open");
+        let ids: Vec<NodeId> = graph.nodes.iter().take(3).map(|n| n.id.clone()).collect();
+        let positions = vec![(0.0, 0.0); graph.nodes.len()];
+        // Bodies far smaller than the fit's floor, all coincident at the origin.
+        let tiny = vec![(0.2, 0.2); graph.nodes.len()];
+
+        let (min_x, min_y, max_x, max_y) =
+            selection_world_rect(graph, &positions, &tiny, &ids, 0.0)
+                .expect("three coincident nodes still frame");
+
+        let floor = graph_min_fit_span();
+        assert!(
+            (max_x - min_x - floor).abs() < 1e-3,
+            "x span is the floor, not the literal 0.2 bbox: {}",
+            max_x - min_x
+        );
+        assert!(
+            (max_y - min_y - floor).abs() < 1e-3,
+            "y span is the floor: {}",
+            max_y - min_y
+        );
+        // The floor widens about the bbox centre rather than anchored at a corner.
+        assert!((f32::midpoint(min_x, max_x) - 0.1).abs() < 1e-3);
+        assert!((f32::midpoint(min_y, max_y) - 0.1).abs() < 1e-3);
+    }
+
+    #[test]
+    fn graph_selection_world_rect_is_none_without_a_frameable_selection() {
+        let mut app = app_with_open_graph();
+        app.set_graph_selection(Vec::new());
+        assert!(
+            app.graph_selection_world_rect().is_none(),
+            "an empty selection invents no rect"
+        );
+
+        app.set_graph_selection(vec![NodeId::circuit("absent_from_this_patch", 0)]);
+        assert!(
+            app.graph_selection_world_rect().is_none(),
+            "a selection the graph no longer holds yields None"
+        );
     }
 
     #[test]
@@ -5918,7 +6402,7 @@ mod tests {
         app.open_graph();
         let graph = app.graph.as_ref().unwrap();
         let pins = app.pinned_indices(graph);
-        let expected = layout::solve(graph, &pins, app.force_solve_knobs());
+        let expected = layout::solve(graph, &pins, app.force_solve_knobs(), None);
         assert_eq!(app.graph_positions, expected);
     }
 
@@ -6929,7 +7413,7 @@ mod tests {
             "the first circuit in .ini order is the pinned tip"
         );
         // The tip is a fixed anchor: it stays exactly at its seed position.
-        let seed = crate::layout::seed_positions(graph);
+        let seed = crate::layout::seed_positions(graph, None);
         assert_eq!(app.graph_positions[0], seed[0], "tip never drifts");
     }
 

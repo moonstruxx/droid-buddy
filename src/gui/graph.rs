@@ -6627,7 +6627,7 @@ mod sliders_panel_tests {
         app.graph_positions[0] = (9_000.0, 9_000.0);
         let graph = app.graph.as_ref().unwrap().clone();
         let pins = app.pinned_indices(&graph);
-        let expected = crate::layout::solve(&graph, &pins, app.force_solve_knobs());
+        let expected = crate::layout::solve(&graph, &pins, app.force_solve_knobs(), None);
         let panel = sliders_panel_layout(&app, pane()).expect("panel shown");
         let center = panel.arrange.center();
         panel_pointer(&mut app, center);

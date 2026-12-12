@@ -98,7 +98,7 @@ fn force_solve_has_no_overlapping_bodies_on_the_fixture_set() {
         let graph = graph_from_fixture(name);
         assert!(!graph.nodes.is_empty(), "{name}: fixture graph is empty");
         let sizes = layout::node_world_sizes(&graph);
-        let positions = layout::solve(&graph, &[], knobs);
+        let positions = layout::solve(&graph, &[], knobs, None);
         assert_eq!(
             positions.len(),
             graph.nodes.len(),

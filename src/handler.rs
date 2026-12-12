@@ -1368,8 +1368,9 @@ fn handle_graph_node_key(app: &mut App, code: &KeyCode) -> bool {
     }
 }
 
-/// The graph pane's camera rows: `c` centers, `Shift+c` refits, the arrows pan.
-/// `true` means the key belonged here.
+/// The graph pane's camera rows: `c` centers, `Shift+c` refits, `Shift+z`
+/// frames the committed selection, the arrows pan. `true` means the key belonged
+/// here.
 fn handle_graph_camera_key(app: &mut App, code: &KeyCode) -> bool {
     match code {
         KeyCode::Char('c') => {
@@ -1388,6 +1389,15 @@ fn handle_graph_camera_key(app: &mut App, code: &KeyCode) -> bool {
                 "Graph zoom {:.0}%",
                 App::GRAPH_ZOOM_PRESETS[App::GRAPH_ZOOM_FIT_INDEX] * 100.0
             );
+            true
+        }
+        KeyCode::Char('Z') => {
+            // Shift+z (winit reports Shift+z as `Char('Z')`): zoom the camera
+            // to the committed node selection through the same world-rect fit
+            // the minimap region zoom uses (graph-view-aspect-and-zoom 2.3/D4).
+            // An empty selection is a silent no-op, and the action moves the
+            // camera only — never the nodes or the selection.
+            app.fit_graph_camera_to_selection();
             true
         }
         KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down => {
@@ -2783,6 +2793,7 @@ pub fn handle_graph_window_frame(frame: &crate::gui::WindowFrame, app: &mut App)
     let node_hit = node_hover_target(app, &world, world_point, camera.zoom);
     publish_graph_hover(app, group_hit, node_hit);
     commit_window_marquee(frame, app);
+    commit_window_selection(frame, app);
 
     if frame.primary_pressed && handle_window_press(frame, app, node_hit, &camera, origin) {
         return;
@@ -3184,6 +3195,35 @@ fn commit_window_marquee(frame: &crate::gui::WindowFrame, app: &mut App) {
             app.select_circuit(node_id);
         }
     }
+}
+
+/// Publish the frame's retained node selection into `App`
+/// (graph-view-aspect-and-zoom 2.0).
+///
+/// The window keeps the committed marquee set between frames (`next_selection`)
+/// and reports it on every frame, while `commit_window_marquee` only names the
+/// primary. Resolving to `NodeId`s here means a later rebuild that reorders nodes
+/// cannot leave a stale scene index behind, and a collapsed group body
+/// contributes every member it hides ([`scene_body_selection`]) instead of being
+/// counted as one node. A minimap gesture names map regions, not nodes, so it
+/// publishes nothing — the guard the primary commit applies.
+fn commit_window_selection(frame: &crate::gui::WindowFrame, app: &mut App) {
+    if app.minimap_drag.is_some() {
+        return;
+    }
+    let isolated = app.isolated_group;
+    let model_indices = app.grouped_view().map_or_else(Vec::new, |view| {
+        scene_body_selection(view, isolated, &frame.selection)
+    });
+    let Some(graph) = app.graph.as_ref() else {
+        return;
+    };
+    let node_ids: Vec<NodeId> = model_indices
+        .into_iter()
+        .filter_map(|index| graph.nodes.get(index))
+        .map(|node| node.id.clone())
+        .collect();
+    app.set_graph_selection(node_ids);
 }
 
 /// Dispatch this frame's press. `true` ends the frame, which is what the early
@@ -3720,15 +3760,35 @@ fn scene_body_node(
     isolated: Option<usize>,
     scene_index: usize,
 ) -> Option<usize> {
-    let mut drawn: Vec<Option<usize>> = Vec::with_capacity(view.nodes.len());
+    scene_body_selection(view, isolated, &[scene_index])
+        .into_iter()
+        .next()
+}
+
+/// Model node indices behind a retained scene-body selection, in scene order and
+/// deduplicated (graph-view-aspect-and-zoom 2.0).
+///
+/// The same mapping as [`scene_body_node`], widened: one drawn body is one model
+/// node, except a collapsed group body, which stands in for every member it
+/// hides. Taking only the group's first member there would frame one node and
+/// call it the selection. Out-of-range indices are skipped exactly as the paint
+/// path skips them, and a scene drawn with grouping off maps one-to-one.
+fn scene_body_selection(
+    view: &GroupedView,
+    isolated: Option<usize>,
+    scene_indices: &[usize],
+) -> Vec<usize> {
+    // Rebuild the drawn order from the view: each body's model nodes, in scene
+    // order. A collapsed group contributes its members where its box is drawn.
+    let mut drawn: Vec<Vec<usize>> = Vec::with_capacity(view.nodes.len());
     let mut emitted = vec![false; view.groups.len()];
     for (node, entry) in view.nodes.iter().enumerate() {
         let ViewNode::Group(group) = *entry else {
-            drawn.push(Some(node));
+            drawn.push(vec![node]);
             continue;
         };
         if isolated == Some(group) {
-            drawn.push(Some(node));
+            drawn.push(vec![node]);
             continue;
         }
         let Some(group_view) = view.groups.get(group) else {
@@ -3737,9 +3797,20 @@ fn scene_body_node(
         if std::mem::replace(&mut emitted[group], true) {
             continue;
         }
-        drawn.push(group_view.members.first().copied());
+        drawn.push(group_view.members.clone());
     }
-    drawn.get(scene_index).copied().flatten()
+    let mut resolved: Vec<usize> = Vec::new();
+    for &index in scene_indices {
+        let Some(members) = drawn.get(index) else {
+            continue;
+        };
+        for &member in members {
+            if !resolved.contains(&member) {
+                resolved.push(member);
+            }
+        }
+    }
+    resolved
 }
 
 fn adjust_value(comp: &mut HwComponent, delta: f32) {
@@ -5557,6 +5628,315 @@ mod tests {
         assert_eq!(app.graph_zoom_preset, App::GRAPH_ZOOM_FIT_INDEX as u8);
     }
 
+    // ---- graph-view-aspect-and-zoom 2.3: zoom the camera to the selection ----
+
+    #[test]
+    fn shift_z_frames_the_committed_selection_in_the_live_pane() {
+        let mut app = app_with_graph();
+        let ids: Vec<NodeId> = app
+            .graph
+            .as_ref()
+            .expect("graph open")
+            .nodes
+            .iter()
+            .take(2)
+            .map(|n| n.id.clone())
+            .collect();
+        assert_eq!(ids.len(), 2, "fixture needs two nodes to frame");
+        app.set_graph_selection(ids.clone());
+
+        let rect = app.graph_selection_world_rect().expect("two nodes frame");
+        // The fake pane `app_with_graph` publishes is 192 x 40 px.
+        let viewport = (192.0_f32, 40.0_f32);
+        let positions_before = app.graph_positions.clone();
+        let primary_before = app.selected_circuit.clone();
+
+        handle_event(&shift_key(KeyCode::Char('Z')), &mut app);
+
+        let cam = app
+            .graph_camera
+            .expect("zoom-to-selection seeds the camera");
+        // The rect already spans whole bodies plus the margin, so the fit is a
+        // pure frame of that rect (no extra node extent) inside the fake pane.
+        let expected = crate::graph_render::GraphCamera::fit_to_world_with_nodes(
+            crate::graph_render::WorldBounds {
+                min_x: rect.0,
+                min_y: rect.1,
+                max_x: rect.2,
+                max_y: rect.3,
+            },
+            (0.0, 0.0),
+            viewport,
+            0.0,
+        );
+        assert!(
+            (cam.zoom - expected.zoom).abs() < 1e-6,
+            "zoom frames the selection rect: {} vs {}",
+            cam.zoom,
+            expected.zoom
+        );
+        // The rect centre maps to the viewport centre and every corner stays on
+        // the canvas: that is what "frames the rect for this pane" means.
+        let (cx, cy) =
+            cam.world_to_pixel(f32::midpoint(rect.0, rect.2), f32::midpoint(rect.1, rect.3));
+        assert!(
+            (cx - viewport.0 / 2.0).abs() < 1.0,
+            "rect centred on x: {cx}"
+        );
+        assert!(
+            (cy - viewport.1 / 2.0).abs() < 1.0,
+            "rect centred on y: {cy}"
+        );
+        let (min_px, min_py) = cam.world_to_pixel(rect.0, rect.1);
+        let (max_px, max_py) = cam.world_to_pixel(rect.2, rect.3);
+        assert!(
+            min_px > -1.0 && min_py > -1.0,
+            "top-left corner is on canvas: ({min_px}, {min_py})"
+        );
+        assert!(
+            max_px < viewport.0 + 1.0 && max_py < viewport.1 + 1.0,
+            "bottom-right corner is on canvas: ({max_px}, {max_py})"
+        );
+        assert_eq!(app.graph_zoom_preset, App::GRAPH_ZOOM_FIT_INDEX as u8);
+        assert!(app.status_message.contains("Graph zoom"));
+        // Framing is a camera move only: the selection, the primary node and the
+        // node positions are unchanged.
+        assert_eq!(app.graph_selection(), ids.as_slice());
+        assert_eq!(app.selected_circuit, primary_before);
+        assert_eq!(app.graph_positions, positions_before);
+    }
+
+    #[test]
+    fn esc_after_zoom_to_selection_keeps_the_existing_escape_path() {
+        let mut app = app_with_graph();
+        let ids: Vec<NodeId> = app
+            .graph
+            .as_ref()
+            .expect("graph open")
+            .nodes
+            .iter()
+            .take(2)
+            .map(|n| n.id.clone())
+            .collect();
+        app.set_graph_selection(ids.clone());
+        handle_event(&shift_key(KeyCode::Char('Z')), &mut app);
+        assert!(
+            app.graph_camera.is_some(),
+            "the action framed the selection"
+        );
+
+        // The minimap region zoom keeps no post-fit transient state: only the
+        // in-flight `minimap_drag` marquee exists, and a keyboard action has no
+        // gesture. So this reuses "nothing at all": no marker is installed and
+        // Esc takes its pre-existing route — closing the focused graph view —
+        // rather than a second cancel semantics.
+        handle_event(&key(KeyCode::Esc), &mut app);
+
+        assert!(
+            app.minimap_drag.is_none(),
+            "no zoom-cancel marker was added"
+        );
+        assert_eq!(app.status_message, "Closed Graph");
+        assert!(
+            app.pane_holding(ViewType::Graph).is_none(),
+            "Esc keeps its existing meaning"
+        );
+        assert_eq!(
+            app.graph_selection(),
+            ids.as_slice(),
+            "framing and Esc never change the selection"
+        );
+
+        // Re-opening goes through the normal first-frame fit path again: the
+        // selection framing does not outlive the view, so the pre-action framing
+        // path governs the next graph.
+        app.pane_hit_rects = vec![(crate::panes::PaneId::BigLeft, Rect::new(8, 0, 192, 40))];
+        app.open_graph();
+        assert!(app.graph_camera.is_none());
+    }
+
+    // ---- graph-view-aspect-and-zoom 2.4: no-ops and non-interference ----
+
+    #[test]
+    fn shift_z_with_empty_selection_is_a_silent_noop() {
+        // The frameable-selection gate lives inside the action, so an empty
+        // selection changes neither camera nor status; the key stays owned by
+        // the graph pane and never reaches another surface.
+        let mut app = app_with_graph();
+        app.set_graph_selection(Vec::new());
+        assert!(app.graph_selection().is_empty());
+        app.graph_camera = Some(crate::graph_render::GraphCamera {
+            zoom: 3.0,
+            pan: (7.0, 9.0),
+        });
+        app.graph_zoom_preset = 0;
+        app.graph_canvas_px = Some((640.0, 300.0));
+        app.status_message = String::from("steady");
+        let positions_before = app.graph_positions.clone();
+        let primary_before = app.selected_circuit.clone();
+
+        let quit = handle_event(&shift_key(KeyCode::Char('Z')), &mut app);
+
+        assert!(!quit, "Shift+Z never quits");
+        let cam = app.graph_camera.expect("the camera stays as it was");
+        assert_eq!(cam.zoom, 3.0);
+        assert_eq!(cam.pan, (7.0, 9.0));
+        assert_eq!(app.graph_zoom_preset, 0, "no preset step");
+        assert_eq!(app.status_message, "steady", "an empty selection is silent");
+        assert_eq!(app.graph_positions, positions_before, "positions untouched");
+        assert_eq!(app.selected_circuit, primary_before, "primary untouched");
+        assert!(app.graph_selection().is_empty());
+    }
+
+    #[test]
+    fn shift_z_with_graph_pane_unfocused_does_not_move_the_camera_or_another_pane() {
+        use crate::panes::PaneId;
+
+        // A non-empty selection proves the guard under test is focus, not the
+        // empty-set no-op above. Exercise both focus targets named in the spec
+        // scenario: the module UI (Physical) and the source viewer.
+        for focus in [PaneId::BigLeft, PaneId::SmallTop] {
+            let mut app = app_with_fixture();
+            if focus == PaneId::SmallTop {
+                // Small view present: graph left, viewer focused in SmallTop.
+                app.layout.small_top.view = Some(ViewType::SourceViewer);
+                app.layout.big_left.view = Some(ViewType::Graph);
+            } else {
+                // Two big panes (no small view): module UI left, graph right.
+                app.layout.small_top.view = None;
+                app.layout.big_left.view = Some(ViewType::Physical);
+                app.layout.big_right.view = Some(ViewType::Graph);
+            }
+            app.layout.focus = focus;
+            app.pane_hit_rects = vec![
+                (PaneId::BigLeft, Rect::new(0, 0, 96, 40)),
+                (PaneId::BigRight, Rect::new(96, 0, 96, 40)),
+                (PaneId::SmallTop, Rect::new(0, 40, 96, 8)),
+            ];
+            app.build_graph_state();
+
+            let ids: Vec<NodeId> = app
+                .graph
+                .as_ref()
+                .expect("graph built")
+                .nodes
+                .iter()
+                .take(2)
+                .map(|n| n.id.clone())
+                .collect();
+            assert!(!ids.is_empty(), "the fixture needs a frameable node");
+            app.set_graph_selection(ids.clone());
+            app.graph_camera = Some(crate::graph_render::GraphCamera {
+                zoom: 3.0,
+                pan: (7.0, 9.0),
+            });
+            app.graph_zoom_preset = 0;
+            app.status_message = String::from("steady");
+            let positions_before = app.graph_positions.clone();
+            assert!(
+                !app.view_focused(ViewType::Graph),
+                "graph must not hold focus for this case ({focus:?})"
+            );
+
+            let quit = handle_event(&shift_key(KeyCode::Char('Z')), &mut app);
+
+            assert!(!quit, "{focus:?}: Shift+Z never quits");
+            let cam = app.graph_camera.expect("the camera stays as it was");
+            assert_eq!((cam.zoom, cam.pan), (3.0, (7.0, 9.0)), "{focus:?}");
+            assert_eq!(app.graph_zoom_preset, 0, "{focus:?}: no preset step");
+            assert_eq!(app.status_message, "steady", "{focus:?}: no status change");
+            assert_eq!(app.layout.focus, focus, "{focus:?}: focus unchanged");
+            assert_eq!(app.graph_selection(), ids.as_slice(), "{focus:?}");
+            assert_eq!(app.graph_positions, positions_before, "{focus:?}");
+        }
+    }
+
+    #[test]
+    fn selection_does_not_hijack_h_and_a_arrangement_bindings() {
+        // `h` and `a` keep their arrangement meanings while a non-empty node
+        // selection is present; the new Shift+Z key does not take them over, and
+        // the selection survives the re-solve they trigger.
+        let mut app = app_with_graph();
+        let ids: Vec<NodeId> = app
+            .graph
+            .as_ref()
+            .expect("graph open")
+            .nodes
+            .iter()
+            .take(2)
+            .map(|n| n.id.clone())
+            .collect();
+        app.set_graph_selection(ids.clone());
+
+        // `h`: Column -> Force, rebuilds and reports the mode.
+        assert_eq!(app.layout_mode, crate::config::LayoutMode::Column);
+        handle_event(&key(KeyCode::Char('h')), &mut app);
+        assert_eq!(app.layout_mode, crate::config::LayoutMode::Force);
+        assert_eq!(app.status_message, "Layout: force");
+        assert_eq!(
+            app.graph_selection(),
+            ids.as_slice(),
+            "h keeps the selection, it does not consume it"
+        );
+
+        // `a`: applies the active arrangement (force) and cycles onward.
+        handle_event(&key(KeyCode::Char('a')), &mut app);
+        assert_eq!(app.status_message, "Arrangement: force");
+        assert_eq!(app.layout_mode, crate::config::LayoutMode::Sections);
+        assert_eq!(
+            app.graph_selection(),
+            ids.as_slice(),
+            "a keeps the selection, it does not consume it"
+        );
+    }
+
+    #[test]
+    fn selection_does_not_hijack_plus_minus_zoom_presets() {
+        // `+`/`-` keep stepping the graph zoom presets while a non-empty node
+        // selection is present; the selection is presentation state and is not
+        // replaced by a framing action here.
+        let mut app = app_with_graph();
+        let ids: Vec<NodeId> = app
+            .graph
+            .as_ref()
+            .expect("graph open")
+            .nodes
+            .iter()
+            .take(2)
+            .map(|n| n.id.clone())
+            .collect();
+        app.set_graph_selection(ids.clone());
+        seed_graph_camera(&mut app);
+        let z0 = app.graph_camera.expect("seeded camera").zoom;
+
+        handle_event(&key(KeyCode::Char('+')), &mut app);
+        let z1 = app.graph_camera.expect("camera kept").zoom;
+        assert!(
+            (z1 - z0 * 1.5).abs() < 1e-2,
+            "'+' still zooms one preset: {z0} -> {z1}"
+        );
+        assert_eq!(app.graph_zoom_preset, App::GRAPH_ZOOM_FIT_INDEX as u8 + 1);
+        assert!(app.status_message.contains("Graph zoom"));
+        assert_eq!(
+            app.graph_selection(),
+            ids.as_slice(),
+            "'+' keeps the selection"
+        );
+
+        handle_event(&key(KeyCode::Char('-')), &mut app);
+        let z2 = app.graph_camera.expect("camera kept").zoom;
+        assert!(
+            (z2 - z0).abs() < 1e-2,
+            "'-' steps the preset back: {z1} -> {z2}"
+        );
+        assert_eq!(app.graph_zoom_preset, App::GRAPH_ZOOM_FIT_INDEX as u8);
+        assert_eq!(
+            app.graph_selection(),
+            ids.as_slice(),
+            "'-' keeps the selection"
+        );
+    }
+
     #[test]
     fn g_c_toggles_latency_coloring_with_existing_status_text() {
         // Design D3: latency coloring moved to the `g c` chord; the status
@@ -6912,7 +7292,7 @@ mod tests {
             tension: app.tension,
             ..Default::default()
         };
-        let expected = crate::layout::solve(graph, &app.pinned_indices(graph), knobs);
+        let expected = crate::layout::solve(graph, &app.pinned_indices(graph), knobs, None);
         assert_eq!(
             app.graph_positions, expected,
             "column→force toggle re-solves with the force solver"
@@ -8287,6 +8667,139 @@ mod tests {
         );
         assert_eq!(app.selected_circuit(), None);
         assert_eq!(app.selected_circuit(), None);
+    }
+
+    /// graph-view-aspect-and-zoom 2.0: the whole committed marquee set reaches
+    /// `App` as model ids in scene order, while the primary still names
+    /// `selected_circuit`.
+    #[test]
+    fn graph_window_frame_publishes_the_whole_committed_selection() {
+        use crate::gui::{MarqueeSelection, WindowFrame};
+        let mut app = app_with_graph_window();
+        // The fixture's repeated buttons collapse into one group body by default;
+        // grouping off makes scene index and node index agree, so the assertion
+        // can name the three nodes outright. The group body itself is covered by
+        // `graph_window_frame_selection_expands_a_collapsed_group`.
+        app.toggle_graph_grouping();
+        let nodes = &app.graph.as_ref().unwrap().nodes;
+        assert!(nodes.len() >= 3, "fixture needs three nodes for a marquee");
+        let expected: Vec<NodeId> = nodes.iter().take(3).map(|n| n.id.clone()).collect();
+        handle_graph_window_frame(
+            &WindowFrame {
+                marquee: Some(MarqueeSelection {
+                    rect: (0.0, 0.0, 400.0, 200.0),
+                    nodes: vec![0, 1, 2],
+                }),
+                selection: vec![0, 1, 2],
+                ..Default::default()
+            },
+            &mut app,
+        );
+        assert_eq!(
+            app.graph_selection(),
+            expected.as_slice(),
+            "all three enclosed nodes reach the app, in scene order"
+        );
+
+        // A fresh press that is not a marquee clears the frame's retained set;
+        // the app-side selection follows it rather than going stale.
+        handle_graph_window_frame(
+            &WindowFrame {
+                primary_pressed: true,
+                ..Default::default()
+            },
+            &mut app,
+        );
+        assert!(
+            app.graph_selection().is_empty(),
+            "a plain press clears the committed selection"
+        );
+    }
+
+    /// graph-view-aspect-and-zoom 2.0: a marquee over a collapsed group body
+    /// stands for every member it hides, not only the primary. Framing "the
+    /// selection" must cover the hidden nodes.
+    #[test]
+    fn graph_window_frame_selection_expands_a_collapsed_group() {
+        use crate::gui::{MarqueeSelection, WindowFrame};
+        let mut app = app_with_grouped_graph_window();
+        let (scene_index, members) = {
+            let view = app.grouped_view().expect("a grouped view");
+            let index = view
+                .nodes
+                .iter()
+                .position(|entry| *entry == ViewNode::Group(0))
+                .expect("the fixture draws a collapsed group body");
+            (index, view.groups[0].members.clone())
+        };
+        assert!(members.len() > 1, "the fixture's group hides several nodes");
+        let expected: Vec<NodeId> = members
+            .iter()
+            .map(|&member| app.graph.as_ref().unwrap().nodes[member].id.clone())
+            .collect();
+        handle_graph_window_frame(
+            &WindowFrame {
+                marquee: Some(MarqueeSelection {
+                    rect: (0.0, 0.0, 400.0, 200.0),
+                    nodes: vec![scene_index],
+                }),
+                selection: vec![scene_index],
+                ..Default::default()
+            },
+            &mut app,
+        );
+        assert_eq!(
+            app.graph_selection(),
+            expected.as_slice(),
+            "a group body contributes all its members"
+        );
+        assert_eq!(
+            app.selected_circuit(),
+            Some(&expected[0]),
+            "the primary stays the group's first member"
+        );
+    }
+
+    /// graph-view-aspect-and-zoom 2.0: the committed selection is graph-surface
+    /// presentation state, so it goes with the surface and with a patch load —
+    /// the same events that drop it window-locally.
+    #[test]
+    fn graph_selection_clears_on_graph_close_and_patch_load() {
+        let mut app = app_with_graph_window();
+        let id = app.graph.as_ref().unwrap().nodes[0].id.clone();
+        app.set_graph_selection(vec![id.clone()]);
+        app.close_graph();
+        assert!(
+            app.graph_selection().is_empty(),
+            "closing the graph drops the committed selection"
+        );
+
+        app.open_graph();
+        app.graph_camera = Some(crate::graph_render::GraphCamera::new());
+        app.set_graph_selection(vec![id]);
+        let patch = Patch::from_ini_file(std::path::Path::new("fixtures/own_buttons.ini")).unwrap();
+        assert!(app.load_patch(patch));
+        assert!(
+            app.graph_selection().is_empty(),
+            "a patch load drops the previous patch's selection"
+        );
+    }
+
+    /// graph-view-aspect-and-zoom 2.0: ids (not scene indices) are stored, so a
+    /// rebuild that keeps a node keeps its selection, and only ids the rebuilt
+    /// graph no longer holds disappear.
+    #[test]
+    fn graph_selection_survives_a_rebuild_and_drops_removed_ids() {
+        let mut app = app_with_graph_window();
+        let kept = app.graph.as_ref().unwrap().nodes[0].id.clone();
+        let gone = NodeId::circuit("not_a_circuit", 7);
+        app.set_graph_selection(vec![kept.clone(), gone]);
+        app.rebuild_graph();
+        assert_eq!(
+            app.graph_selection(),
+            &[kept],
+            "the surviving node's id is kept, the removed one dropped"
+        );
     }
 
     // ── 5.1 regression anchoring inside handler.rs (fixtures/source_navigation.ini) ──
