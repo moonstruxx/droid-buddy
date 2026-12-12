@@ -590,7 +590,16 @@ The system SHALL compute, on request, the transitive set of nodes a chosen root 
 
 ### Requirement: Column layout arrangement
 
-The graph layout SHALL provide a deterministic column arrangement as its default. Each node SHALL be assigned a column from topological depth (the capped Bellman-Ford depth, dense-normalized to `0..N-1`), and nodes SHALL be placed width-aware within their column: the column's width from its widest node, column blocks centered horizontally, nodes stacked vertically with spacing so nodes in a column never overlap, all coordinates snapped to the layout grid. Within-column ordering SHALL be strict slot order by default and SHALL offer a configurable barycenter crossing-minimization option. Controller and jack nodes SHALL sit in fixed outer columns on the column arrangement, with circuit columns between them. The arrangement SHALL be deterministic: same patch, same machine, same layout. The user SHALL be able to toggle to the force-directed arrangement; the column arrangement is the default.
+The column arrangement SHALL place each node by dense-normalized topological depth (capped
+Bellman-Ford): column blocks sized by their widest member, left to right, members centered on
+their block, stacked on vertical slots so no two nodes overlap, all coordinates grid-snapped.
+Controllers and input jacks SHALL occupy the fixed left outer column, output jacks the fixed
+right. The arrangement SHALL be deterministic: same patch, same machine, same layout.
+
+<!-- graph-view-aspect-and-zoom 1.7 supersedes graph-column-layout D5's "column is the default":
+the out-of-box default is the sections arrangement, because it is the arrangement whose seed
+consumes the live pane aspect. Column keeps every property here except being the default; the
+user reaches it through `a`/`h` or `[layout] mode = "column"`. -->
 
 #### Scenario: Nodes arrange into non-overlapping columns
 
@@ -743,3 +752,54 @@ The minimap↔world mapping SHALL have one implementation, shared by the pointer
 
 - **WHEN** the graph has no nodes
 - **THEN** no minimap is laid out and minimap gestures are inert
+
+### Requirement: Zoom to selection
+
+The graph pane SHALL provide an action that fits the camera to the world bounding box of the
+current node selection plus a configured margin. The action SHALL be instant (no animated
+transition) and SHALL NOT alter node positions.
+
+It SHALL reuse the existing "fit the camera to a world rect" path rather than introduce a
+second framing implementation.
+
+#### Scenario: Selecting nodes and framing them
+
+- **WHEN** the user has two or more nodes selected in the graph pane and invokes the
+  zoom-to-selection action
+- **THEN** the camera frames exactly the selection's bounding box plus the margin, at a zoom
+  that fills the live graph pane.
+
+#### Scenario: Leaving the framed view
+
+- **WHEN** the user presses `Esc` after a zoom-to-selection
+- **THEN** there is no framing state to drop, because the action stores none: `Esc` keeps its pane
+  meaning (a marquee in flight is cancelled first, otherwise the focused view closes), the
+  selection does not change, and reopening the graph lands on the normal first-frame fit
+- **AND** `Shift+C` is the in-place way back to the whole-graph fit, as it always was
+
+<!-- Reconciled 2026-12-12 during implementation: the minimap region zoom stores no pre-action
+camera either, so "dropped the same way" means "no second escape semantics", not "a camera is
+restored". Adding a marker or an Esc branch would have given the graph pane two meanings for one
+key, which design D4 rejects. -->.
+
+#### Scenario: Empty selection is a silent no-op
+
+- **WHEN** nothing is selected and the action is invoked
+- **THEN** nothing changes, no camera move happens, and no error is reported.
+
+#### Scenario: Positions are not touched
+
+- **WHEN** zoom-to-selection runs
+- **THEN** node positions, pinned anchors and the active arrangement are unchanged; only the
+  camera moves.
+
+### Requirement: Zoom-to-selection clamps to the existing minimum span
+
+The framed rect SHALL clamp to the same minimum span the minimap region zoom enforces, and no
+second clamp rule SHALL be introduced.
+
+#### Scenario: A selection wider than the pane zooms out
+
+- **WHEN** the selected nodes' bounding box plus margin exceeds the pane on either axis
+- **THEN** the camera zooms out to frame it, clamped at the minimum span, without inventing a
+  second clamp rule.
