@@ -433,6 +433,13 @@ fn render_png(root: &Path, shot: &Shot) -> Vec<u8> {
         .wgpu()
         .build_ui_state(
             |ui: &mut egui::Ui, app: &mut App| {
+                // Mirror the window loop's pre-paint step (`main.rs`): the
+                // load-time solve ran before any pane rect existed, so the
+                // first frame adopts the live pane aspect once and refits
+                // (`graph-view-aspect-and-zoom` 1.7). Without it every shot
+                // renders the headless fallback wrap, which is a shape the app
+                // never shows.
+                app.adopt_pending_seed_aspect();
                 gui::paint_frame(app, ui);
             },
             app,

@@ -26,12 +26,15 @@ current seed output unchanged.
 - **THEN** the wrap target follows the tall aspect, so nodes spread down the pane rather than
   being folded into an artificially wide grid.
 
-#### Scenario: Sections wrapping derives its row target from the aspect
+#### Scenario: Sections wrapping chooses its row target by measuring the packing
 
 - **WHEN** the sections arrangement solves with a known pane aspect
-- **THEN** the row width target is derived from that aspect, and at the aspect recorded for
-  `fixtures/own_scale.ini` (510 lanes, measured 2732 × 2500) the derived target reproduces the
-  same wrap count as the fixed 4000-unit target.
+- **THEN** the row width target is chosen by packing the lanes at each candidate target and taking
+  the packing whose bounding-box aspect is closest to the pane aspect in log space
+- **AND** at the aspect recorded for `fixtures/own_scale.ini` (510 lanes, measured
+  2732 × 2500) the chosen packing is closer to that aspect than the fixed 4000-unit target's
+  packing (19 rows at aspect 1.184 versus 18 rows at 1.359, re-baselined 2026-12-13 by
+  `droid_tui-m0q`: a target measured from the packing cannot also keep the old wrap count).
 
 #### Scenario: No pane keeps today's seed
 
@@ -39,11 +42,44 @@ current seed output unchanged.
   geometry)
 - **THEN** the seed output equals the pre-change output and the fixed wrap target applies.
 
+### Requirement: The out-of-box arrangement consumes the pane aspect
+
+The default arrangement SHALL be the one whose seed consumes the live pane aspect, so a fresh
+install without a `[layout]` table produces a graph shaped by the pane rather than by a fixed
+world width. The column and force arrangements SHALL stay reachable through the arrangement
+controls.
+
+#### Scenario: Fresh install opens a pane-shaped graph
+
+- **WHEN** no `[layout]` table exists in the config and a patch is opened
+- **THEN** the active arrangement is the sections arrangement and the solved bounding box
+  tracks the live graph pane's aspect
+- **AND** pressing `a` or `h` still reaches the column and force arrangements.
+
+### Requirement: The first frame adopts the pane aspect once
+
+A solve that runs before any pane rect has been published (patch load, graph open) SHALL use
+the no-pane fallback, and the window loop SHALL re-solve exactly once as soon as a graph pane
+rect exists, then refit the camera. That one adoption is the only solve a pane change may
+trigger on its own.
+
+#### Scenario: Loading a patch lands on the pane-shaped layout
+
+- **WHEN** a patch is loaded and the first frame publishes the graph pane
+- **THEN** the graph re-solves once with that pane's aspect and the camera frames the result,
+  without the user pressing an arrangement key.
+
+#### Scenario: Adoption does not repeat
+
+- **WHEN** the pane is resized after the adoption
+- **THEN** the adoption does not run again and the positions stay frozen until the next
+  arrangement action.
+
 ### Requirement: Arrangement shape is stable across resizes
 
-The pane aspect SHALL be consumed at solve time only — patch load, `a`, the arrange button,
-optimizer preview and `h` mode changes. A pane resize alone SHALL NOT re-solve the graph, and
-SHALL NOT change the frozen positions the camera currently frames.
+The pane aspect SHALL be consumed at solve time only — patch load, the first-frame adoption,
+`a`, the arrange button, optimizer preview and `h` mode changes. A pane resize alone SHALL NOT
+re-solve the graph, and SHALL NOT change the frozen positions the camera currently frames.
 
 #### Scenario: Resizing the pane does not re-solve
 

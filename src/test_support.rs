@@ -156,6 +156,10 @@ pub fn two_group_app() -> crate::app::App {
         ..Graph::default()
     };
     let mut app = crate::app::App::new();
+    // A static fixture graph for scene-shape tests: they need the cluster
+    // containers drawn, which the sections arrangement deliberately suppresses
+    // (`graph-view-aspect-and-zoom` 1.7 made sections the out-of-box default).
+    app.layout_mode = crate::config::LayoutMode::Column;
     app.graph = Some(graph);
     app.graph_positions = vec![(0.0, 0.0), (260.0, 0.0), (520.0, 0.0), (780.0, 0.0)];
     app

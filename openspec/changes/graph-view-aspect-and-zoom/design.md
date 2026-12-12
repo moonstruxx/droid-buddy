@@ -146,6 +146,73 @@ TDD London at the public entries, per the repo's convention:
   Each one the new seed moves gets a stated reason of its own; re-baselining a set in one edit
   is not a verification.
 
+## Apply-time decisions (2026-12-12, section 4 of `tasks.md`)
+
+### D6 — The out-of-box default is the sections arrangement (supersedes graph-column-layout D5)
+
+Implementation revealed that D1-D3's plumbing reaches only `solve` (force) and
+`solve_sections`: `LayoutMode::Column` dispatches to `solve_columns_pinned`, which has no aspect
+parameter and never consumes one (`app.rs` `solve_graph_positions`). The user's config carries
+no `[layout]` table, so the column mode was the active one — the aspect work was dead code at
+runtime. Measured on `fixtures/own_scale.ini` (511 nodes) through a throwaway probe:
+column 591 × 60 920 (aspect **0.010**), force at pane aspect 0.8 → 1.018, sections at 0.8 →
+0.685. The user chose (2026-12-12) to make the aspect-consuming arrangement the default rather
+than widen the change into the column solver.
+
+- `DEFAULT_LAYOUT_MODE = Sections` (`config.rs`); the unknown-value fallback uses the same
+  constant. Column and force remain reachable via `a`, `h`, or `[layout] mode`.
+- The live spec sentence "the column arrangement is the default"
+  (`openspec/specs/signal-flow-graph/spec.md:593`) is amended by this change's delta and that
+  amendment is the authority; `graph-column-layout` D5 is superseded on that point only.
+- Consequence recorded honestly: the sections arrangement deliberately draws no banner-group
+  container (spec "No cluster boxes drawn in sections mode"), so the out-of-box graph shows
+  banner groups as density rather than as boxes. The column arrangement keeps the containers
+  and every regression fixture that asserts them now pins `LayoutMode::Column` explicitly
+  (`test_support::two_group_app`, `gui::graph::scene_app`, `regression::anchor_app`,
+  `regression::anchor_graph`).
+
+### D7 — One first-frame adoption of the pane aspect (amends D3)
+
+A patch load and `open_graph` solve before any frame has published `pane_hit_rects`, so
+`live_graph_viewport()` is `None` there and the seed takes the fixed fallback target — on the
+sections default that is aspect 1.33 in an upright pane until the user presses an arrangement
+key. That is the same "top-to-bottom" surprise this change exists to remove, one frame later.
+
+- `build_and_solve_graph` records `graph_aspect_pending` when it solved without an aspect;
+  the window loop calls `App::adopt_pending_seed_aspect()` before `begin_graph_settle` and the
+  first frame that has a graph-pane rect re-solves once, refits, re-arms the settle, and clears
+  the flag. The flag is one-shot, so D3's "a resize never re-solves" still holds.
+- Verified by `app::tests::out_of_box_default_adopts_the_live_pane_aspect_on_the_first_frame`,
+  which walks the real out-of-box path (fresh `App`, no `[layout]` table, real fixture) and
+  asserts the adopted bounding box tracks an upright 900 × 1100 pane.
+
+### D8 — The sections row target is chosen by measuring the packing
+
+The closed form of task 1.3 (`aspect · (Σ lane_h + lanes · gap) / √lanes`) assumed a uniform
+grid; the greedy packer's realized aspect grows roughly quadratically with that estimate, so a
+wide pane received far too few rows. Measured before the fix: `fixtures/own_scale.ini` solved
+to bbox aspect 2.86 at pane 1.6 and 11.47 at pane 3.2; `fixtures/own_buttons.ini` to 2.25 and
+9.09. With sections as the default (D6) that is a flat ribbon on any landscape pane — the
+transposed twin of the defect this change exists to remove, so it does not ship as a known
+limitation (`droid_tui-m0q`).
+
+- The packing walk is extracted into `pack_lanes(lane_w, lane_h, target) -> PackedLanes`, which
+also reports the bounding box the packed grid claims.
+- `sections_row_target` packs 65 fixed log-spaced candidates (`2^(1/8)` steps from 250 to
+64 000, a const array — no RNG, no per-run allocation) and takes the packing whose bbox aspect
+is closest to the pane aspect in log space; ties go to the larger target. `None` keeps
+`SECTIONS_ROW_TARGET_W` and the exact pre-aspect packing.
+- Re-baselined with its reason: at the historical measurement aspect 1.093 the chosen packing
+is 19 rows at aspect 1.184 (log distance 0.08) instead of the fixed target's 18 rows at 1.359
+(0.22). A target measured from the packing cannot also reproduce the old wrap count, so the
+`sections_row_target_keeps_the_measured_wrap_count_at_the_recorded_aspect` test keeps its name
+and asserts the closer-packing property, and the `graph-arrange` delta scenario is amended in
+the same edit.
+- Verified by `sections_solved_bbox_tracks_the_pane_aspect`: solved bbox within 10 % of the pane
+aspect at 0.376, 0.548, 0.685, 0.8, 1.093, 1.326, 1.6, 2.253 and 3.2 (worst measured 6.9 % at
+3.2, against 258 % before). Every non-`None` sections solve lands on new positions, so the
+graph-bearing screenshot assets were re-blessed.
+
 ## Open questions carried into apply
 
 1. The exploration `droid_tui-ylc` may name a different decision point (e.g. the pane aspect

@@ -52,3 +52,38 @@ second clamp rule SHALL be introduced.
 - **WHEN** the selected nodes' bounding box plus margin exceeds the pane on either axis
 - **THEN** the camera zooms out to frame it, clamped at the minimum span, without inventing a
   second clamp rule.
+
+## MODIFIED Requirements
+
+### Requirement: Column layout arrangement
+
+The column arrangement SHALL place each node by dense-normalized topological depth (capped
+Bellman-Ford): column blocks sized by their widest member, left to right, members centered on
+their block, stacked on vertical slots so no two nodes overlap, all coordinates grid-snapped.
+Controllers and input jacks SHALL occupy the fixed left outer column, output jacks the fixed
+right. The arrangement SHALL be deterministic: same patch, same machine, same layout.
+
+<!-- graph-view-aspect-and-zoom 1.7 supersedes graph-column-layout D5's "column is the default":
+the out-of-box default is the sections arrangement, because it is the arrangement whose seed
+consumes the live pane aspect. Column keeps every property here except being the default; the
+user reaches it through `a`/`h` or `[layout] mode = "column"`. -->
+
+#### Scenario: Nodes arrange into non-overlapping columns
+
+- **WHEN** a patch with 60 circuits is loaded and the graph view opens
+- **THEN** nodes arrange into dense-normalized columns aligned left to right, no two nodes in a column overlap, and coordinates sit on the layout grid.
+
+#### Scenario: Column layout is deterministic
+
+- **WHEN** the same patch is loaded twice on the same machine
+- **THEN** both runs produce identical node positions.
+
+#### Scenario: Controller and jack nodes sit outside the circuit columns
+
+- **WHEN** the graph view opens on the column arrangement
+- **THEN** controller, input-jack, and output-jack nodes render in fixed outer columns with the circuit columns between them.
+
+#### Scenario: Force layout reachable by toggle
+
+- **WHEN** the user toggles from the column arrangement to the force arrangement
+- **THEN** the graph re-solves with the force-directed layout and the choice persists for the session.

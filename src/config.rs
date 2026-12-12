@@ -58,9 +58,13 @@ pub const PHYSICAL_ZOOM_BASELINE: u32 = 2;
 pub const DEFAULT_PLUGINS_ENABLED: bool = true;
 
 /// Graph-arrangement defaults under `[layout]` (graph-column-layout D5): the
-/// deterministic column arrangement is the out-of-box default; the force
-/// solver stays reachable via the toggle.
-pub const DEFAULT_LAYOUT_MODE: LayoutMode = LayoutMode::Column;
+/// sections arrangement (the aspect-aware wrapped-lane solver) is the
+/// out-of-box default; `column` and `force` stay reachable via the toggle.
+/// Sections is the default because it is the only arrangement that consumes
+/// the live graph-pane aspect (`graph-view-aspect-and-zoom` 1.7) — the column
+/// path stacks one depth per column and produced a ~0.01-aspect ribbon on the
+/// default view.
+pub const DEFAULT_LAYOUT_MODE: LayoutMode = LayoutMode::Sections;
 /// Within-column ordering default: strict slot order (nthelper style); the
 /// barycenter crossing-minimization sweeps are opt-in.
 pub const DEFAULT_LAYOUT_ORDERING: LayoutOrdering = LayoutOrdering::Strict;
@@ -346,7 +350,7 @@ impl Plugins {
 /// Graph-arrangement mode under `[layout]` (graph-column-layout D5): the
 /// deterministic column arrangement, the force-directed solver, or the
 /// sections solver (joint black-hole solve). Unknown values in the file warn
-/// once on stderr and fall back to [`LayoutMode::Column`]; the manual
+/// once on stderr and fall back to [`DEFAULT_LAYOUT_MODE`]; the manual
 /// `Deserialize` keeps the rest of the file loadable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -368,7 +372,7 @@ impl<'de> Deserialize<'de> for LayoutMode {
             "sections" => Self::Sections,
             other => {
                 eprintln!("warning: unknown layout mode \"{other}\"; valid choices: column, force, sections");
-                Self::Column
+                DEFAULT_LAYOUT_MODE
             }
         })
     }
@@ -1751,7 +1755,7 @@ mod tests {
         std::fs::write(cfg_dir.join(CONFIG_FILE_NAME), "theme = \"mono\"\n").unwrap();
         let loaded = load_at(&dir);
         assert_eq!(loaded.layout, Layout::default());
-        assert_eq!(loaded.layout.mode, LayoutMode::Column);
+        assert_eq!(loaded.layout.mode, LayoutMode::Sections);
         assert_eq!(loaded.layout.ordering, LayoutOrdering::Strict);
         assert_eq!(loaded.theme, "mono");
     }
@@ -1793,7 +1797,7 @@ mod tests {
         .unwrap();
         let loaded = load_at(&dir);
         assert_eq!(loaded.layout.ordering, LayoutOrdering::Barycenter);
-        assert_eq!(loaded.layout.mode, LayoutMode::Column);
+        assert_eq!(loaded.layout.mode, LayoutMode::Sections);
     }
 
     #[test]
@@ -1808,7 +1812,7 @@ mod tests {
         .unwrap();
         let loaded = load_at(&dir);
         // Only the bad value falls back; the rest of the file still loads.
-        assert_eq!(loaded.layout.mode, LayoutMode::Column);
+        assert_eq!(loaded.layout.mode, LayoutMode::Sections);
         assert_eq!(loaded.theme, "mono");
     }
 
@@ -1824,7 +1828,7 @@ mod tests {
         .unwrap();
         let loaded = load_at(&dir);
         assert_eq!(loaded.layout.ordering, LayoutOrdering::Strict);
-        assert_eq!(loaded.layout.mode, LayoutMode::Column);
+        assert_eq!(loaded.layout.mode, LayoutMode::Sections);
     }
 
     #[test]
