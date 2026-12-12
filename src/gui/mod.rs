@@ -151,7 +151,7 @@ pub struct WindowFrame {
     /// The committed node selection after this frame, as `SceneSpec::nodes`
     /// indices (graph-view-aspect-and-zoom 2.0). `marquee` only exists on the
     /// drag frame; this is the set the window retains between frames
-    /// ([`graph::next_selection`]), so the handler can resolve it to model ids on
+    /// (`graph::next_selection`), so the handler can resolve it to model ids on
     /// every frame. Empty when nothing is selected.
     pub selection: Vec<usize>,
 }

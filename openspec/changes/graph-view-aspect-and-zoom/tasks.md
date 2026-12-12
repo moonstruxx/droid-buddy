@@ -48,7 +48,7 @@ Every remaining task needs a worker.
   bounding box whose aspect falls inside the tolerance band for a wide pane and for a tall
   pane, asserted as two cases. <!-- agent: rusty-engineer.build, depends_on: [1.2], touches: [src/layout.rs] -->
 
-- [ ] 1.5 **Pass the aspect in from the one place that owns it.** The rebuild path
+- [x] 1.5 **Pass the aspect in from the one place that owns it.** The rebuild path
   (`rebuild_graph` / `apply_arrangement`) fetches `live_graph_viewport()` once and passes the
   aspect down. No second read of `pane_hit_rects` is added. Verify: a test asserts the solver
   receives `None` when no pane holds the graph, and the graph chain still has exactly one
@@ -92,6 +92,35 @@ Every remaining task needs a worker.
 - [x] 2.5 **Help entry.** Add the binding to the help surface. Verify: the help test asserts
   the new line and that the existing graph-pane entries are unchanged. <!-- agent: frontend-engineer, depends_on: [2.3], touches: [src/help.rs] -->
 
+## Assertion review (3.1)
+
+Walked every assertion the aspect seed moves. No expected value rewritten, no test
+deleted or skipped (86 → 91 `#[test]`), existing literals only gained `None`. All
+justified; nothing changed.
+
+- `tests/force_arrangement_invariants.rs:101`, `tests/perf_gate.rs:199,240`: only
+  `solve(..., None)` appended; `None` is the pre-change solver by construction.
+- ~60 `None` appends in `layout.rs` tests (`.slot` `:5029`, anchors `:4026`,
+  penetration `:5455`): old literals kept byte-for-byte; `rows == natural` ⇒
+  `chunk == 0`, `column_start[l] == l`, `sections_row_target(None, _) ==
+  SECTIONS_ROW_TARGET_W`, so `None` is identical by construction.
+- Both `*_with_no_aspect_reproduces_pre_aspect_positions` tests (`:2791`, `:2823`):
+  seed literals follow from the old formulas (`x = depth·80, y = order·120`; lane
+  pitch 86/100) and match existing literals; solved values are exact, not a range.
+- `sections_row_target_keeps_the_measured_wrap_count_...` (`:6444`): `rows_fixed == 18`
+  pins today's grid, `rows_derived == rows_fixed` is the graph-arrange scenario at
+  aspect 1.093 verbatim; the 5% band is the only tolerance and guards the derivation.
+- `wrapped_layer_seed_tracks_...` (`:6475`): tall pane equal to the `None` seed (D1,
+  exact); `columns.len() > 3` is directional but the old seed has 3, so it cannot pass
+  unwrapped; the bbox band is the graph-arrange scenario (tall 0.111 vs floor 0.1).
+- `pinned_anchor_survives_..._aspect_wrap` (`:6527`): `seed_wrapped[12] !=
+  seed_fixed[12]` fails if lane 10 misses the wrap; `column_before[12] == anchor` and
+  `sections[12] == seed_wrapped[12]` are exact (index pins hold their seed slot, not
+  the carried world position); `lane_order` pins "no reorder". The `column_after ==
+  column_before`/determinism asserts recompute identical inputs — redundant, not weaker.
+
+Gates green: `cargo test --locked`, clippy `-D warnings`, `fmt --check`, `codehealth.py`.
+
 ## 3. Gates and documentation
 
 - [ ] 3.1 **Changed position assertions reviewed one by one.** This repository keeps no
@@ -100,12 +129,12 @@ Every remaining task needs a worker.
   the new seed moves, state per assertion why the new arrangement is the expected one, and do
   not re-baseline a set in one edit. Verify: no assertion changed without a recorded reason. <!-- agent: horst-engineer.build, depends_on: [1.4], touches: [src/layout.rs, tests/force_arrangement_invariants.rs] -->
 
-- [ ] 3.2 **Both heads agree.** `cargo test --locked` and
+- [x] 3.2 **Both heads agree.** `cargo test --locked` and
   `cargo run --release --locked --quiet -- --self-test fixtures/own_buttons.ini` both pass;
   the self-test is the one step that drives the real paint dispatch. Verify: both exit codes
   recorded. <!-- agent: horst-engineer.fast, depends_on: [2.5], touches: [] -->
 
-- [ ] 3.3 **Gates.** `cargo fmt --check`, `cargo clippy --all-targets --all-features --locked
+- [x] 3.3 **Gates.** `cargo fmt --check`, `cargo clippy --all-targets --all-features --locked
   -- -D warnings`, `cargo test --locked`, `cargo build --release --locked`,
   `cargo test --release --test perf_gate --locked` and `python3 scripts/codehealth.py` stay
   green. Verify: exit codes recorded. <!-- agent: horst-engineer.fast, depends_on: [3.1, 3.2], touches: [] -->

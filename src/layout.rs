@@ -284,7 +284,7 @@ pub const SECTIONS_LANE_MAX_NODE_W: f32 = 240.0;
 /// Fallback row width in world units for the wrapped sections seed when no
 /// graph pane is laid out (sections-black-hole-solver 3.8; `None` keeps this
 /// fixed target per `graph-view-aspect-and-zoom` D1). With a pane aspect the
-/// row target is derived in [`sections_row_target`] instead.
+/// row target is derived in `sections_row_target` instead.
 ///
 /// `sections_lanes` packs lanes left→right while they fit under the target and
 /// wraps to a new row otherwise. The constant was chosen so a ~500-lane patch
@@ -397,8 +397,8 @@ pub fn solve(
 ///
 /// `aspect` is the live graph-pane aspect (width : height), or `None` when no
 /// pane is laid out (`graph-view-aspect-and-zoom` D1). It reaches the seed via
-/// [`seed_positions_sections`] and the relaxation's slice/hole targets through
-/// [`run_iterations_with_aspect`], which wrap the lanes at the same target;
+/// `seed_positions_sections` and the relaxation's slice/hole targets through
+/// `run_iterations_with_aspect`, which wrap the lanes at the same target;
 /// `None` keeps [`SECTIONS_ROW_TARGET_W`] and reproduces the pre-aspect output
 /// exactly.
 pub fn solve_sections(
