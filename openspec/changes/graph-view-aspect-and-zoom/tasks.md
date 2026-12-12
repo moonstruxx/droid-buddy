@@ -123,7 +123,7 @@ Gates green: `cargo test --locked`, clippy `-D warnings`, `fmt --check`, `codehe
 
 ## 3. Gates and documentation
 
-- [ ] 3.1 **Changed position assertions reviewed one by one.** This repository keeps no
+- [x] 3.1 **Changed position assertions reviewed one by one.** This repository keeps no
   snapshots: the arrangement expectations live as literal positions and bounding-box guards in
   `src/layout.rs`'s tests and in `tests/force_arrangement_invariants.rs`. Walk every assertion
   the new seed moves, state per assertion why the new arrangement is the expected one, and do
@@ -139,10 +139,10 @@ Gates green: `cargo test --locked`, clippy `-D warnings`, `fmt --check`, `codehe
   `cargo test --release --test perf_gate --locked` and `python3 scripts/codehealth.py` stay
   green. Verify: exit codes recorded. <!-- agent: horst-engineer.fast, depends_on: [3.1, 3.2], touches: [] -->
 
-- [ ] 3.4 **Docs regenerated, not hand-edited.** `ARCHITECTURE.md` §graph chain and the
+- [x] 3.4 **Docs regenerated, not hand-edited.** `ARCHITECTURE.md` §graph chain and the
   guardrails are regenerated with the repo's `/make-*` skills, and every new constant's doc
   comment names its consumer. Verify: `git status` shows only generated text, and each new
   constant names where it is read. <!-- agent: devops-engineer.fast, depends_on: [3.3], touches: [ARCHITECTURE.md, .agents/skills/pc-guardrails-project/SKILL.md] -->
 
-- [ ] 3.5 **Validation.** `openspec validate graph-view-aspect-and-zoom --strict` passes.
+- [x] 3.5 **Validation.** `openspec validate graph-view-aspect-and-zoom --strict` passes.
   Verify: the validator output is quoted in the change. <!-- agent: devops-engineer.fast, depends_on: [3.4], touches: [] -->
