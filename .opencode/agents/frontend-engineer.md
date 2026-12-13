@@ -1,6 +1,6 @@
 ---
 description: Frontend engineer for Rust 2021 + egui 0.36 immediate-mode GUI on winit 0.30/wgpu 30, semantic colour tokens, and headless egui paint tests
-mode: subagent
+mode: all
 permission:
   edit: allow
   bash: allow

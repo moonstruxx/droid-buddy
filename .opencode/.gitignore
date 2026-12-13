@@ -8,3 +8,4 @@ tmp/
 harness-run.json
 agents/build.md
 agents/plan.md
+.agent-registry.json

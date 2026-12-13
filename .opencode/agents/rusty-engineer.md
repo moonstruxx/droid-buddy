@@ -1,6 +1,6 @@
 ---
 description: Rust engineer for ratatui 0.29 + crossterm 0.28 TUI, monolith/layered architecture, Rust design patterns, and terminal UI development
-mode: subagent
+mode: all
 color: "#31D85E"
 permission:
   edit: allow

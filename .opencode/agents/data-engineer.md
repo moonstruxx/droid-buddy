@@ -1,6 +1,6 @@
 ---
 description: Data engineer for patch-corpus analysis, CSV/JSON feature pipelines and offline-fitted decision tables in Rust 2021 + Python 3 stdlib, with corpus-wide data-quality guards
-mode: subagent
+mode: all
 permission:
   edit: allow
   bash: allow
