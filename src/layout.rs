@@ -1631,6 +1631,34 @@ pub fn node_world_sizes(graph: &Graph) -> Vec<(f32, f32)> {
         .collect()
 }
 
+/// World-space `(width, height)` node bodies **as the renderer draws them**
+/// (sections-black-hole-solver 3.10) — the extent the painter draws and therefore
+/// the extent the pointer hit test measures against (ADR 40).
+///
+/// Outside sections mode this is exactly [`node_world_sizes`]. In sections mode
+/// each width is clamped to [`SECTIONS_LANE_MAX_NODE_W`], the same cap
+/// [`sections_lanes`] uses when it sizes the lanes, so a wide node's drawn body
+/// never outgrows the lane the solver reserved for it (its label then simply
+/// ellipsizes a little more, ADR 43). The cap is scoped to sections mode because
+/// the layout is solved once at build time while zoom is a render-time concern: an
+/// unconditional cap would change the default column layout.
+///
+/// One clamp serves every surface: the scene's drawn width *is* its spec-space hit
+/// extent, the tooltip, marquee and edge-port attribution geometry all follow the
+/// clamped frame, and `handler::graph_world_sizes` reads its world-space bodies
+/// through this function. The grouping pass reads it too, because a group's card is
+/// sized and centred from these extents: with the uncapped estimate a gathered
+/// group would open half a body-width away from the card it was opened from.
+pub fn drawn_world_sizes(mode: LayoutMode, graph: &Graph) -> Vec<(f32, f32)> {
+    let mut sizes = node_world_sizes(graph);
+    if mode == LayoutMode::Sections {
+        for (w, _) in &mut sizes {
+            *w = w.min(SECTIONS_LANE_MAX_NODE_W);
+        }
+    }
+    sizes
+}
+
 /// Core barycenter sweeps (design gv5): group the `active` node indices into
 /// layers by `depth`, run [`CROSSING_SWEEPS`] alternating-direction passes
 /// that re-order each layer by the mean (barycenter) of its neighbors' current

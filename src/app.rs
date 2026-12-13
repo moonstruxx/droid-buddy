@@ -4349,7 +4349,9 @@ impl App {
     fn compute_grouped_view(&self) -> Option<crate::graph_group::GroupedView> {
         let graph = self.graph.as_ref()?;
         let positions = self.graph_display_positions();
-        let sizes = crate::layout::node_world_sizes(graph);
+        // The grouping pass sizes and centres a group card from the bodies the
+        // painter draws, so it reads the mode-aware extents (ADR 40).
+        let sizes = crate::layout::drawn_world_sizes(self.layout_mode, graph);
         // An isolated group always draws through its members (design D4), so the
         // isolate folds into the expanded set here instead of each consumer
         // compensating for it — the painter, the pointer hit test and the

@@ -1,11 +1,15 @@
 //! Same-type node grouping: a post-solve view transform (graph-same-type-grouping
 //! design D1).
 //!
-//! Grouping never re-arranges anything. It consumes the display positions the
-//! solver already published plus the per-node world extents (ADR 40) and answers
-//! one question — which drawn node stands in for which model node — so the
-//! painter, the pointer hit test and the highlight mapping all read the same
-//! answer instead of each deriving its own.
+//! Grouping never re-solves: it consumes the display positions the solver already
+//! published plus the per-node world extents (ADR 40) and answers one question —
+//! which drawn node stands in for which model node — so the painter, the pointer
+//! hit test and the highlight mapping all read the same answer instead of each
+//! deriving its own. The one answer that is more than a mapping is the drawn
+//! position list ([`GroupedView::drawn`]): an open group whose type is spread over
+//! both axes gathers its members onto the card it was opened from, because
+//! revealing them where the layout left them replaced a small body with an outline
+//! around the canvas (design D5b).
 //!
 //! Pure and deterministic: union-find merges in ascending node index and every
 //! derived collection is sorted, so the same graph, positions and settings
@@ -122,13 +126,26 @@ pub struct Group {
     pub bbox: (f32, f32, f32, f32),
     /// `(min_x, min_y, max_x, max_y)` union of the members' drawn extents, in the
     /// same corner convention as [`Self::bbox`] (positions are top-left corners, so
-    /// a caller grows it by one body to reach the drawn frames) and **never**
-    /// compacted, however far the type is spread.
+    /// a caller grows it by one body to reach the drawn frames).
+    ///
+    /// A spread group that is *open* gathers its members onto its card (see
+    /// [`Self::spread`]), so for that one case this is the gathered union; while
+    /// the group is collapsed it is the union of the positions the layout gave the
+    /// members.
     ///
     /// An expanded group is only visible as the outline around its members, drawn
     /// and hit-tested from this union, so a member body still answers as part of
     /// its open group (design D5).
     pub members_bbox: (f32, f32, f32, f32),
+    /// True when the members' union is wide on both axes, so [`Self::bbox`] is one
+    /// nominal body at [`Self::center`] rather than the union itself (design D5b).
+    ///
+    /// A spread type sits all over the canvas, so the union would be a box around
+    /// the graph; opening such a group gathers its members into a compact grid on
+    /// that nominal body instead ([`GroupedView::drawn`]), which is what keeps the
+    /// open group where its card was. A collinear group is already compact and
+    /// opens where the layout drew it.
+    pub spread: bool,
 }
 
 /// A drawn stand-in for one model node.
@@ -148,8 +165,8 @@ pub struct ViewEdge {
     pub sink: ViewNode,
 }
 
-/// The grouping pass's whole answer: the groups, the node mapping and the
-/// aggregated cables.
+/// The grouping pass's whole answer: the groups, the node mapping, the
+/// aggregated cables, and the positions the scene draws at.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GroupedView {
     /// Groups ordered by ascending first member; index into this vector is the
@@ -159,17 +176,29 @@ pub struct GroupedView {
     pub nodes: Vec<ViewNode>,
     /// Deduplicated cables in first-occurrence order, resolved onto `nodes`.
     pub edges: Vec<ViewEdge>,
+    /// Parallel to `graph.nodes`: the world positions to draw with. Equal to the
+    /// positions the pass was given, except that a spread group which is drawn
+    /// open gathers its members into a compact grid on its card
+    /// ([`Group::spread`]) — so opening a group reveals it where the card stood
+    /// instead of around the canvas, and closing it puts the card back on the
+    /// members' centre of mass.
+    ///
+    /// Everything that must agree with the picture reads this list rather than the
+    /// layout's own positions: the painter, the pointer hit test and the group
+    /// outline. A gathered member is drawn away from the position the layout holds
+    /// for it, so it also cannot be dragged ([`Self::is_gathered`]).
+    pub drawn: Vec<(f32, f32)>,
 }
 
 impl GroupedView {
-    /// The ungrouped view: every node drawn individually, edges one-for-one with
-    /// `graph.edges`.
+    /// The ungrouped view: every node drawn individually, at its own position,
+    /// with edges one-for-one with `graph.edges`.
     ///
     /// Offering this from the same type means the painter never needs a
     /// "grouping off" branch — switching grouping off just swaps the view. Edges
     /// whose endpoint is missing from the graph are dropped, exactly as in the
     /// grouped constructor.
-    pub fn identity(graph: &Graph) -> Self {
+    pub fn identity(graph: &Graph, positions: &[(f32, f32)]) -> Self {
         let index = node_index(graph);
         let nodes = (0..graph.nodes.len()).map(ViewNode::Individual).collect();
         let edges = graph
@@ -185,6 +214,7 @@ impl GroupedView {
             groups: Vec::new(),
             nodes,
             edges,
+            drawn: positions.to_vec(),
         }
     }
 
@@ -198,6 +228,17 @@ impl GroupedView {
             .iter()
             .position(|group| group.members.binary_search(&node).is_ok())
     }
+
+    /// Is `node` drawn somewhere other than the position the layout holds for it —
+    /// a spread group's member while the group is open?
+    ///
+    /// Such a member is gathered onto its group's card for display, so a drag on
+    /// it would move a position nobody can see while the drawn body stayed put.
+    pub fn is_gathered(&self, node: usize) -> bool {
+        self.group_of(node).is_some_and(|group| {
+            self.groups[group].spread && self.nodes.get(node) == Some(&ViewNode::Individual(node))
+        })
+    }
 }
 
 /// Build the grouped view of `graph`.
@@ -209,7 +250,8 @@ impl GroupedView {
 /// this pass. `expanded` holds the indices of groups the user opened: an expanded
 /// group keeps its entry in [`GroupedView::groups`] but its members are drawn
 /// individually, which is what lets the outline stay visible while the contents
-/// are laid out in place.
+/// are laid out in place — or gathered onto the group's card when the type is a
+/// two-dimensional spread ([`Group::spread`], [`GroupedView::drawn`]).
 ///
 /// Only [`NodeKind::Circuit`] nodes group; controllers and jacks always map to
 /// [`ViewNode::Individual`] because they are physical endpoints of the patch, not
@@ -226,7 +268,7 @@ pub fn group_nodes<S: BuildHasher>(
     expanded: &HashSet<usize, S>,
 ) -> GroupedView {
     if !settings.enabled {
-        return GroupedView::identity(graph);
+        return GroupedView::identity(graph, positions);
     }
 
     let index = node_index(graph);
@@ -239,7 +281,7 @@ pub fn group_nodes<S: BuildHasher>(
         sizes,
         settings.policy,
     );
-    let groups = collapsible_groups(
+    let mut groups = collapsible_groups(
         graph,
         &candidates,
         &mut merged,
@@ -247,11 +289,13 @@ pub fn group_nodes<S: BuildHasher>(
         positions,
     );
     let nodes = view_nodes(graph, &groups, expanded);
+    let drawn = gather_open_spreads(&mut groups, &nodes, positions, sizes);
     let edges = view_edges(graph, &index, &nodes);
     GroupedView {
         groups,
         nodes,
         edges,
+        drawn,
     }
 }
 
@@ -355,6 +399,7 @@ fn collapsible_groups(
             center: footprint.center,
             bbox: footprint.drawn,
             members_bbox: footprint.members,
+            spread: footprint.spread,
         });
     }
     groups
@@ -503,8 +548,10 @@ struct Footprint {
     center: (f32, f32),
     /// The collapsed box itself (see [`Group::bbox`]).
     drawn: (f32, f32, f32, f32),
-    /// The members' union, never compacted (see [`Group::members_bbox`]).
+    /// The members' union as the layout drew it (see [`Group::members_bbox`]).
     members: (f32, f32, f32, f32),
+    /// Whether the box compacted to a nominal body (see [`Group::spread`]).
+    spread: bool,
 }
 
 /// Group footprint from its members' drawn positions — one extent rule for both
@@ -518,17 +565,26 @@ struct Footprint {
 /// of one body height down — the members are collinear, a single column or row of
 /// any length, and their union is the honest box. When both axes are wide the type
 /// is spread in two dimensions, so the box is one nominal body centred on the
-/// members' centroid and the group draws compactly where its type concentrates. A
-/// run component is always a tight cluster, so it takes the enclosing branch
-/// unchanged.
+/// members' centroid. A run component is always a tight cluster, so it takes the
+/// enclosing branch unchanged.
 ///
 /// Both extents are returned: `drawn` is all a collapsed group paints, while
-/// `members` is the union the expanded outline and its hit box cover even when
-/// `drawn` compacted to a nominal body.
+/// `members` is the union its members are drawn at — the members' own union, or
+/// the gathered grid the open spread group lays them out on
+/// ([`gather_open_spreads`]).
 ///
 /// A member without a position is skipped, so a partially populated `positions`
 /// slice still yields a usable box; a group with no known position falls back to
 /// the origin rather than inventing a spread.
+///
+/// [`Group::center`] is the members' centroid only in the compacted branch. In the
+/// collinear branch the drawn box *is* the members' union, and a union-sized box
+/// has to sit on the union to enclose it: an asymmetric stack (members at x = 0 /
+/// 10 / 100 has its centroid at 36.7) would leave the box sticking out past the
+/// members it is supposed to enclose if it were centred on the centroid. A
+/// nominal body has no union to sit on, so it takes the centroid — the centre of
+/// mass the group is asked to be located at — and the members are gathered around
+/// it when the group opens.
 fn footprint(members: &[usize], positions: &[(f32, f32)]) -> Footprint {
     let mut known = members
         .iter()
@@ -538,6 +594,7 @@ fn footprint(members: &[usize], positions: &[(f32, f32)]) -> Footprint {
             center: (0.0, 0.0),
             drawn: (0.0, 0.0, 0.0, 0.0),
             members: (0.0, 0.0, 0.0, 0.0),
+            spread: false,
         };
     };
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (x, y, x, y);
@@ -559,6 +616,7 @@ fn footprint(members: &[usize], positions: &[(f32, f32)]) -> Footprint {
             center: (min_x.midpoint(max_x), min_y.midpoint(max_y)),
             drawn: members_bbox,
             members: members_bbox,
+            spread: false,
         };
     }
     let divisor = count as f32;
@@ -572,7 +630,100 @@ fn footprint(members: &[usize], positions: &[(f32, f32)]) -> Footprint {
             centroid.1 + NODE_WORLD_H / 2.0,
         ),
         members: members_bbox,
+        spread: true,
     }
+}
+
+/// `(min_x, min_y, max_x, max_y)` union of the members' top-left corners, in the
+/// corner convention [`Group::members_bbox`] uses. Members without a position are
+/// skipped; an empty result is the origin box, so a caller never invents a spread.
+fn member_union(members: &[usize], positions: &[(f32, f32)]) -> (f32, f32, f32, f32) {
+    let mut known = members
+        .iter()
+        .filter_map(|&member| positions.get(member).copied());
+    let Some((x, y)) = known.next() else {
+        return (0.0, 0.0, 0.0, 0.0);
+    };
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (x, y, x, y);
+    for (x, y) in known {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    (min_x, min_y, max_x, max_y)
+}
+
+/// The positions to draw with, and the group extents that follow from them.
+///
+/// A spread group is one nominal body at the members' centroid while it is
+/// collapsed (design D5b), but its members are wherever the layout left them — over
+/// the whole canvas. Opening it would then replace a small card with an outline
+/// around the canvas: the group appears to jump away from the pointer that pressed
+/// it. So an **open** spread group gathers its members into a compact grid on the
+/// card it was opened from: the same centre, deterministic row-major order, every
+/// body at most one cell wide, rows centred so the grid's own centre is the card's.
+/// Closing the group puts the card back on the same centroid, so neither press
+/// moves the group.
+///
+/// A collinear group is already compact and opens where the layout drew it; a
+/// collapsed group draws its card, so its members keep their positions.
+fn gather_open_spreads(
+    groups: &mut [Group],
+    nodes: &[ViewNode],
+    positions: &[(f32, f32)],
+    sizes: &[(f32, f32)],
+) -> Vec<(f32, f32)> {
+    let mut drawn = positions.to_vec();
+    for (index, group) in groups.iter_mut().enumerate() {
+        if !group.spread || group.members.is_empty() {
+            continue;
+        }
+        // A collapsed group draws its card instead of its members, so there is
+        // nothing to gather; only the open one lays its members out.
+        if group
+            .members
+            .iter()
+            .any(|&member| nodes.get(member) == Some(&ViewNode::Group(index)))
+        {
+            continue;
+        }
+        // Without a position for every member there is no grid to place them on;
+        // leave a partially populated list alone rather than inventing geometry.
+        if group
+            .members
+            .iter()
+            .any(|&member| member >= positions.len())
+        {
+            continue;
+        }
+        let (wide, high) = group
+            .members
+            .iter()
+            .fold((0.0_f32, 0.0_f32), |max, &member| {
+                let size = size_of(member, sizes);
+                (max.0.max(size.0), max.1.max(size.1))
+            });
+        let columns = (group.members.len() as f32).sqrt().ceil().max(1.0) as usize;
+        let rows = group.members.len().div_ceil(columns);
+        // Positions are top-left corners while `center` names the nominal body's
+        // centre, so the card's frame centre is `center` shifted by half a body.
+        let card = (group.center.0 + wide / 2.0, group.center.1 + high / 2.0);
+        let top = card.1 - rows as f32 * high / 2.0;
+        for (slot, &member) in group.members.iter().enumerate() {
+            let (row, column) = (slot / columns, slot % columns);
+            // Cells are one widest body across, and each body sits at its cell's
+            // top-left corner — the corner convention every position in the layout
+            // uses. Left-aligning is what keeps the grid symmetric about the card:
+            // a narrower body centred in its cell would shorten the union on one
+            // side and pull the outline off the card's centre.
+            let in_row = columns.min(group.members.len() - row * columns) as f32;
+            let left = card.0 - in_row * wide / 2.0;
+            drawn[member] = (left + column as f32 * wide, top + row as f32 * high);
+        }
+        group.members_bbox = member_union(&group.members, &drawn);
+    }
+    drawn
 }
 
 /// Node id → node index, first occurrence winning.
@@ -698,6 +849,150 @@ mod tests {
     /// Real-sized bodies for `count` nodes.
     fn bodies(count: usize) -> Vec<(f32, f32)> {
         vec![(NOMINAL_WIDTH, NODE_WORLD_H); count]
+    }
+
+    /// Design D5b (droid_tui-rlr): a spread `Type` group is a compact card at the
+    /// members' centroid while collapsed, so its members are drawn wherever the
+    /// layout left them. Opening it must not move the group, so the pass gathers
+    /// them into a compact grid on that card — the decision pinned here.
+    ///
+    /// The alternatives, rejected: drawing the members' union as the collapsed
+    /// card (on `own_scale.ini` that is a body 316 × 60 936 world units tall, its
+    /// opaque fill painting over the graph and its hit box — a collapsed group
+    /// always consumes the press — swallowing every node inside it); and outlining
+    /// only the members near the card (a spread's centroid sits on no member, so
+    /// that set is empty and expanding would reveal nothing).
+    #[test]
+    fn opening_a_spread_group_gathers_its_members_onto_its_card() {
+        let nodes: Vec<GraphNode> = (0..5).map(|i| circuit_node("encoder", i)).collect();
+        let positions = vec![
+            (0.0, 0.0),
+            (400.0, 0.0),
+            (0.0, 400.0),
+            (400.0, 400.0),
+            (800.0, 200.0),
+        ];
+        let graph = hand_built(nodes, Vec::new());
+        let sizes = bodies(graph.nodes.len());
+        let settings = GroupSettings::default();
+        let collapsed = group_nodes(&graph, &positions, &sizes, &settings, &HashSet::new());
+        let open = group_nodes(&graph, &positions, &sizes, &settings, &HashSet::from([0]));
+
+        let card = &collapsed.groups[0];
+        assert!(card.spread, "fixture guard: a two-dimensional spread");
+        assert_eq!(
+            collapsed.drawn, positions,
+            "a collapsed group leaves the layout alone"
+        );
+        assert_eq!(
+            open.groups[0].center, card.center,
+            "the card stays on the members' centroid, so closing puts it back"
+        );
+        assert_eq!(
+            open.groups[0].bbox, card.bbox,
+            "and keeps its compacted body"
+        );
+
+        // The frame centre of the gathered grid is the card's: positions are
+        // top-left corners, so a body's centre is half a body in from its corner.
+        let (min_x, min_y, max_x, max_y) = open.groups[0].members_bbox;
+        let (mw, mh) = sizes[0];
+        let grid = ((min_x + max_x + mw) / 2.0, (min_y + max_y + mh) / 2.0);
+        let frame = (card.center.0 + mw / 2.0, card.center.1 + mh / 2.0);
+        assert!(
+            (grid.0 - frame.0).abs() < 0.5 && (grid.1 - frame.1).abs() < 0.5,
+            "the gathered grid sits on the card: {grid:?} vs {frame:?}"
+        );
+
+        // A compact grid, not the spread: shorter than the raw union on both axes.
+        let extent = |bbox: (f32, f32, f32, f32)| (bbox.2 - bbox.0, bbox.3 - bbox.1);
+        let gathered = extent(open.groups[0].members_bbox);
+        let raw = extent(card.members_bbox);
+        assert!(
+            gathered.0 < raw.0 && gathered.1 < raw.1,
+            "the open group is compact: {gathered:?} against {raw:?}"
+        );
+        assert_ne!(
+            open.groups[0].members_bbox, card.members_bbox,
+            "the open group publishes the union it draws at"
+        );
+        assert_eq!(
+            open.groups[0].members_bbox,
+            member_union(&open.groups[0].members, &open.drawn),
+            "the width that follows is the drawn grid's"
+        );
+
+        // Every member draws on the gathered grid: three columns of one body across,
+        // two rows, row-major in ascending member order, each row centred on the
+        // card (120 × 80 bodies, card frame centre (380, 240)).
+        let mut slots: Vec<(f32, f32)> = open.groups[0]
+            .members
+            .iter()
+            .map(|&member| open.drawn[member])
+            .collect();
+        slots.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.total_cmp(&b.0)));
+        assert_eq!(
+            slots,
+            vec![
+                (200.0, 160.0),
+                (320.0, 160.0),
+                (440.0, 160.0),
+                (260.0, 240.0),
+                (380.0, 240.0),
+            ],
+            "the gathered slots: row-major, one body per cell, rows centred on the card"
+        );
+    }
+
+    /// Only an open two-dimensional spread moves: a stack opens where it was drawn,
+    /// and a collapsed spread keeps the layout's positions for its members — the
+    /// gathering is a property of the open state, so neither direction of the press
+    /// is a re-layout (droid_tui-rlr).
+    #[test]
+    fn only_an_open_spread_group_moves_its_members() {
+        let stack: Vec<GraphNode> = (0..5).map(|i| circuit_node("encoder", i)).collect();
+        let stacked: Vec<(f32, f32)> = (0..5)
+            .map(|i| (120.0, 80.0 + i as f32 * NODE_WORLD_H))
+            .collect();
+        let graph = hand_built(stack, Vec::new());
+        let sizes = bodies(graph.nodes.len());
+        let settings = GroupSettings::default();
+        let open = group_nodes(&graph, &stacked, &sizes, &settings, &HashSet::from([0]));
+        assert!(
+            !open.groups[0].spread,
+            "fixture guard: a stack is collinear"
+        );
+        assert_eq!(
+            open.drawn, stacked,
+            "a collinear group expands in place, as it always did"
+        );
+        assert!(
+            !open.is_gathered(0),
+            "a drawn-in-place member can be dragged"
+        );
+
+        let spread: Vec<GraphNode> = (0..5).map(|i| circuit_node("encoder", i)).collect();
+        let scattered = vec![
+            (0.0, 0.0),
+            (400.0, 0.0),
+            (0.0, 400.0),
+            (400.0, 400.0),
+            (800.0, 200.0),
+        ];
+        let graph = hand_built(spread, Vec::new());
+        let sizes = bodies(graph.nodes.len());
+        let collapsed = group_nodes(&graph, &scattered, &sizes, &settings, &HashSet::new());
+        assert_eq!(
+            collapsed.drawn, scattered,
+            "a collapsed spread draws its card, so its members stay put"
+        );
+        assert!(
+            !collapsed.is_gathered(0),
+            "nothing is gathered while the group is closed"
+        );
+        let open = group_nodes(&graph, &scattered, &sizes, &settings, &HashSet::from([0]));
+        assert!(open.is_gathered(0), "the open spread gathers its members");
+        assert!(!open.is_gathered(5), "and only its members");
     }
 
     /// The longest run of one circuit type drawn contiguously in a single
@@ -1045,7 +1340,7 @@ mod tests {
             &off,
             &HashSet::new(),
         );
-        assert_eq!(view, GroupedView::identity(&graph));
+        assert_eq!(view, GroupedView::identity(&graph, &drawn.positions));
         assert!(view.groups.is_empty());
         for (index, drawn) in view.nodes.iter().enumerate() {
             assert_eq!(*drawn, ViewNode::Individual(index));

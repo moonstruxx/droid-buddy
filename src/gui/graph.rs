@@ -1522,8 +1522,12 @@ pub(crate) fn build_scene_spec_with_view(
     let render_clusters = !filtered && app.layout_mode != crate::config::LayoutMode::Sections;
     // Draw the animated (settling) positions when a settle is running; equal to
     // the solved `graph_positions` otherwise. Owned locally so the borrow lives
-    // through the scene build.
+    // through the scene build. Under grouping the grouping answer carries the
+    // list to draw at: an open spread group draws its members gathered on its
+    // card instead of where the layout left them (design D5b), and the painter
+    // must read what the pointer hit test reads.
     let display = app.graph_display_positions();
+    let positions: &[(f32, f32)] = groups.map_or(display.as_slice(), |view| view.drawn.as_slice());
     // An isolate (design D4) narrows the drawn set to the isolated group's
     // members plus their immediate cable neighbours, which draw dimmed.
     let isolate = groups.and_then(|view| isolate_view(app, graph, view));
@@ -1532,7 +1536,7 @@ pub(crate) fn build_scene_spec_with_view(
         theme,
         SceneInput {
             graph,
-            positions: &display,
+            positions,
             camera,
             render_clusters,
             groups,
@@ -1569,7 +1573,7 @@ fn scene_groups(app: &App) -> Option<GroupedView> {
     }
     let graph = app.graph.as_ref()?;
     let positions = app.graph_display_positions();
-    let sizes = crate::layout::node_world_sizes(graph);
+    let sizes = crate::layout::drawn_world_sizes(app.layout_mode, graph);
     let settings = app.group_settings();
     // Isolating a group draws its members individually — the isolate reads as
     // "these nodes, plus their neighbours" (design D4) — so it is expanded for
@@ -1630,35 +1634,6 @@ fn isolate_view(app: &App, graph: &Graph, view: &GroupedView) -> Option<Isolate>
         members,
         neighbours,
     })
-}
-
-/// World-space `(width, height)` node bodies as the renderer draws them
-/// (sections-black-hole-solver 3.10). Outside sections mode this is exactly
-/// [`crate::layout::node_world_sizes`] — the layout's per-node width estimate
-/// that sizes every other mode's frames (ADR 40). In sections mode each width
-/// is clamped to [`crate::layout::SECTIONS_LANE_MAX_NODE_W`], the same cap
-/// [`crate::layout::sections_lanes`] uses when it sizes the lanes, so a wide
-/// node's drawn body never outgrows the lane the solver reserved for it (its
-/// label then simply ellipsizes a little more, ADR 43). The cap is scoped to
-/// sections mode because the layout is solved once at build time while zoom is
-/// a render-time concern: an unconditional cap would change the default column
-/// layout.
-///
-/// One clamp serves both surfaces: the scene's drawn width *is* its spec-space
-/// hit extent ([`node_at`], [`nodes_in_rect`], [`nearest_node_at`]), so the
-/// tooltip, marquee and edge-port attribution geometry all follow the clamped
-/// frame. The terminal/window pointer path tests the same extents in *world*
-/// units (`handler::apply_graph_frame`); that path must read its body sizes
-/// through this function too, which is why it is `pub(crate)` — a node's raw
-/// estimate there would make the hover highlight reach past the drawn frame.
-pub(crate) fn drawn_world_sizes(mode: crate::config::LayoutMode, graph: &Graph) -> Vec<(f32, f32)> {
-    let mut sizes = crate::layout::node_world_sizes(graph);
-    if mode == crate::config::LayoutMode::Sections {
-        for (w, _) in &mut sizes {
-            *w = w.min(crate::layout::SECTIONS_LANE_MAX_NODE_W);
-        }
-    }
-    sizes
 }
 
 /// Shared scene core inputs: the graph to map through `camera`, its solved
@@ -1782,8 +1757,8 @@ fn build_scene(
     // size is its reserved world size times the zoom, so the column
     // arrangement stays overlap-free at any zoom. Indexed by full-graph index.
     // In sections mode the width is clamped to the lane cap there (task 3.10)
-    // via `drawn_world_sizes`; every other mode is unchanged.
-    let world = drawn_world_sizes(app.layout_mode, graph);
+    // via `layout::drawn_world_sizes`; every other mode is unchanged.
+    let world = crate::layout::drawn_world_sizes(app.layout_mode, graph);
     let geometry = SceneGeometry {
         positions,
         world: &world,
@@ -1831,7 +1806,7 @@ fn build_scene(
     // Expanded groups draw their members as ordinary nodes, so the group itself
     // is only visible as the outline around them (design D5).
     if let Some(view) = groups {
-        clusters.extend(build_group_outlines(style, view, &built));
+        clusters.extend(build_group_outlines(style, view, &built, &geometry));
     }
 
     Some(SceneSpec {
@@ -1940,39 +1915,22 @@ fn collapsed_group(view: Option<&GroupedView>, node: usize) -> Option<(usize, &G
 /// every side. Node positions are top-left corners, so the members' frames
 /// reach one body down-right of `bbox`: the box is centred on the frame union —
 /// the group's `center` shifted by half a body — which is both what makes it
-/// contain every member frame and the same footprint the expanded group's
-/// outline encloses. It is labelled `<circuit> ×<count>`, framed in the tokens
-/// that circuit's own nodes wear, and carrying the strongest highlight class any
-/// member would wear ([`group_styling`], task 6.1). Being an ordinary
-/// [`NodeSpec`] it gets the painter's zoom scaling, level-of-detail chrome and
-/// label-ellipsis rule unchanged.
+/// contain every member frame and the footprint the group is opened from. It is
+/// labelled `<circuit> ×<count>`, framed in the tokens that circuit's own nodes
+/// wear, and carrying the strongest highlight class any member would wear
+/// ([`group_styling`], task 6.1). Being an ordinary [`NodeSpec`] it gets the
+/// painter's zoom scaling, level-of-detail chrome and label-ellipsis rule
+/// unchanged.
 fn group_node_spec(style: SceneStyle<'_>, group: &Group, pass: &NodePass<'_>) -> NodeSpec {
-    let SceneStyle { theme, zoom, .. } = style;
-    let (min_x, min_y, max_x, max_y) = group.bbox;
-    let mut member = (0.0_f32, 0.0_f32);
-    for &m in &group.members {
-        let (w, h) = pass.geometry.world.get(m).copied().unwrap_or_default();
-        member = (member.0.max(w), member.1.max(h));
-    }
-    let world_w = (max_x - min_x) + member.0 + 2.0 * GROUP_PAD;
-    let world_h = (max_y - min_y) + member.1 + 2.0 * GROUP_PAD;
-    // Positions are node top-left corners, so the members' frames reach one body
-    // down-right of `bbox`: the box is centred on the members' *frame* union —
-    // `center` shifted by half a body — which is what makes it contain every
-    // member frame, and the same footprint the expanded group's outline encloses.
-    let centre = (
-        group.center.0 + member.0 / 2.0,
-        group.center.1 + member.1 / 2.0,
-    );
-    let (px, py) = pass.geometry.camera.world_to_pixel(centre.0, centre.1);
-    let (w, h) = (world_w * zoom, world_h * zoom);
+    let SceneStyle { theme, .. } = style;
+    let (x, y, w, h) = group_card_rect(style, group, &pass.geometry);
     let (border, label_color, border_width) = group_styling(style, group, pass);
     NodeSpec {
-        x: px - w / 2.0,
-        y: py - h / 2.0,
+        x,
+        y,
         w,
         h,
-        radius: NODE_RADIUS * zoom,
+        radius: NODE_RADIUS * style.zoom,
         fill: theme.rgb(theme.graph_node_fill),
         border,
         border_width,
@@ -1983,6 +1941,37 @@ fn group_node_spec(style: SceneStyle<'_>, group: &Group, pass: &NodePass<'_>) ->
         input_port: false,
         output_port: false,
     }
+}
+
+/// The pixel rect `(x, y, w, h)` of collapsed group `group`'s card — the body
+/// [`group_node_spec`] paints, and the footprint an open group is gathered onto.
+///
+/// The members' `bbox` grown by one member body and [`GROUP_PAD`] on every side,
+/// centred on the members' frame union (positions are top-left corners, so that
+/// is the group's `center` shifted by half a body). A spread type's `bbox` is one
+/// nominal body at the members' centroid, so its card is a compact stand-in — and
+/// the open group draws its members on exactly this footprint
+/// ([`crate::graph_group::GroupedView::drawn`]), which is what keeps opening it
+/// in place.
+fn group_card_rect(
+    style: SceneStyle<'_>,
+    group: &Group,
+    geometry: &SceneGeometry<'_>,
+) -> (f32, f32, f32, f32) {
+    let (min_x, min_y, max_x, max_y) = group.bbox;
+    let mut member = (0.0_f32, 0.0_f32);
+    for &m in &group.members {
+        let (w, h) = geometry.world.get(m).copied().unwrap_or_default();
+        member = (member.0.max(w), member.1.max(h));
+    }
+    let world_w = (max_x - min_x) + member.0 + 2.0 * GROUP_PAD;
+    let world_h = (max_y - min_y) + member.1 + 2.0 * GROUP_PAD;
+    let (centre_x, centre_y) = geometry.camera.world_to_pixel(
+        group.center.0 + member.0 / 2.0,
+        group.center.1 + member.1 / 2.0,
+    );
+    let (w, h) = (world_w * style.zoom, world_h * style.zoom);
+    (centre_x - w / 2.0, centre_y - h / 2.0, w, h)
 }
 
 /// The structural diff class a collapsed group stands in for: a group wears the
@@ -2643,14 +2632,17 @@ fn build_clusters(
 ///
 /// The outline wraps the members' own drawn rects — [`Group::members_bbox`]
 /// projected through the camera — and never [`Group::bbox`]: that one is the
-/// collapsed body and compacts to a nominal box for a spread type, which would
-/// leave the outline floating between the member bodies instead of around them
-/// (ADR 40: the extent the pointer hit-tests in
-/// `handler::group_outline_box` is the same one).
+/// collapsed body and compacts to a nominal box for a spread type. It also wraps
+/// the collapsed card's rect, so an open group's extent always contains the body
+/// it was opened from: a gathered spread group's grid is smaller than that card,
+/// and a press that opened the group must leave its point inside the group
+/// (ADR 40: the extent the pointer hit-tests in `handler::group_outline_box` is
+/// the same one).
 fn build_group_outlines(
     style: SceneStyle<'_>,
     view: &GroupedView,
     built: &BuiltNodes,
+    geometry: &SceneGeometry<'_>,
 ) -> Vec<ClusterSpec> {
     let SceneStyle { theme, zoom, .. } = style;
     let pad = (CLUSTER_PAD * zoom).max(2.0);
@@ -2673,11 +2665,19 @@ fn build_group_outlines(
         ) else {
             continue;
         };
+        // The card is where the group was opened from, and the open group keeps it
+        // in its extent.
+        let (card_x, card_y, card_w, card_h) = group_card_rect(style, group, geometry);
+        let (x0, y0) = (union.0.min(card_x), union.1.min(card_y));
+        let (x1, y1) = (
+            (union.0 + union.2).max(card_x + card_w),
+            (union.1 + union.3).max(card_y + card_h),
+        );
         outlines.push(ClusterSpec {
-            x: union.0,
-            y: union.1,
-            w: union.2,
-            h: union.3,
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
             title: format!("{} \u{d7}{}", group.circuit, group.members.len()),
             border: theme.rgb(theme.graph_node_border),
             title_color: theme.rgb(theme.graph_node_title),
@@ -5346,6 +5346,106 @@ mod window_paint_tests {
         let out = paint(Some(&scene), egui::vec2(1280.0, 800.0));
         assert_eq!(out.beziers, 1, "one aggregated cable stroke");
         assert_eq!(out.polygons, 1, "one direction arrow");
+    }
+
+    /// The same five copies as [`stacked_copies_app`], but their drawn positions are
+    /// spread over both axes — the two-dimensional `Type` spread that compacts to a
+    /// nominal card at the members' centroid (fixture name: `spread_copies_app`).
+    fn spread_copies_app() -> App {
+        let mut app = stacked_copies_app();
+        app.graph_positions = vec![
+            (0.0, 0.0),
+            (400.0, 0.0),
+            (0.0, 400.0),
+            (400.0, 400.0),
+            (800.0, 200.0),
+            (1400.0, 120.0),
+        ];
+        app
+    }
+
+    /// droid_tui-rlr: an open spread group paints its members gathered on the card it
+    /// was opened from, and the outline covers that card.
+    ///
+    /// Before the gather, opening the card drew the members where the solver left
+    /// them — the outline was the 800 × 400 union of a 252 × 172 card, so the group
+    /// appeared to jump away from the pointer that pressed it. Now the members paint
+    /// on a compact grid inside an outline that covers the card, so the painted group
+    /// is the one that was pressed.
+    #[test]
+    fn expanded_spread_group_paints_its_members_on_its_card() {
+        let collapse = |app: &App| {
+            let scene = scene_of(app);
+            let body = group_body(&scene);
+            (body.x, body.y, body.w, body.h)
+        };
+        let mut app = spread_copies_app();
+        assert!(
+            app.grouped_view().expect("a grouped view").groups[0].spread,
+            "fixture guard: a two-dimensional spread"
+        );
+        let card = collapse(&app);
+
+        app.toggle_group_expanded(0);
+        let scene = scene_of(&app);
+        assert_eq!(scene.nodes.len(), 6, "every member draws on its own");
+        assert_eq!(scene.clusters.len(), 1, "one outline around the group");
+        let outline = &scene.clusters[0];
+        let card_rect =
+            egui::Rect::from_min_size(egui::pos2(card.0, card.1), egui::vec2(card.2, card.3));
+        assert!(
+            outline.x <= card_rect.left() + 0.5
+                && outline.y <= card_rect.top() + 0.5
+                && outline.x + outline.w >= card_rect.right() - 0.5
+                && outline.y + outline.h >= card_rect.bottom() - 0.5,
+            "the outline covers the card it was opened from: card {card:?}, \
+             outline ({}, {}, {}, {})",
+            outline.x,
+            outline.y,
+            outline.w,
+            outline.h
+        );
+        for &idx in &outline.member_indices {
+            let body = &scene.nodes[idx];
+            assert!(
+                body.x >= outline.x
+                    && body.y >= outline.y
+                    && body.x + body.w <= outline.x + outline.w
+                    && body.y + body.h <= outline.y + outline.h,
+                "member body {idx} paints inside the group outline"
+            );
+        }
+        // The painter draws the grouping answer's own list, so the bodies sit on the
+        // gathered grid rather than where the layout left them (identity camera, so
+        // world units are pixels).
+        let order = |positions: &mut Vec<(f32, f32)>| {
+            positions.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.total_cmp(&b.0)));
+            positions.clone()
+        };
+        let view = app.grouped_view().expect("a grouped view");
+        let mut painted: Vec<(f32, f32)> = outline
+            .member_indices
+            .iter()
+            .map(|&idx| (scene.nodes[idx].x, scene.nodes[idx].y))
+            .collect();
+        let mut gathered: Vec<(f32, f32)> = view.groups[0]
+            .members
+            .iter()
+            .map(|&member| view.drawn[member])
+            .collect();
+        assert_eq!(
+            order(&mut painted),
+            order(&mut gathered),
+            "the painted members are the gathered positions"
+        );
+        let centre = |x: f32, y: f32, w: f32, h: f32| (x + w / 2.0, y + h / 2.0);
+        let (outline_cx, outline_cy) = centre(outline.x, outline.y, outline.w, outline.h);
+        let (card_cx, card_cy) = centre(card.0, card.1, card.2, card.3);
+        assert!(
+            (outline_cx - card_cx).abs() < 1.0 && (outline_cy - card_cy).abs() < 1.0,
+            "opening the group does not move it: card centre ({card_cx}, {card_cy}), \
+             outline centre ({outline_cx}, {outline_cy})"
+        );
     }
 
     /// Task 4.1 keeps the painter's level-of-detail rule for group labels: a box

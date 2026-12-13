@@ -2798,8 +2798,11 @@ pub fn handle_graph_window_frame(frame: &crate::gui::WindowFrame, app: &mut App)
         .map(|(px, py)| camera.pixel_to_world(px - origin.0, py - origin.1));
     // Both targets are resolved before dispatch: the group answers a press on its
     // own drawn body, the node answers a press on a member inside an open group.
+    // An open spread group draws its members gathered on its card, so the node
+    // test reads the grouping answer's drawn list, not the layout's positions.
+    let drawn = graph_drawn_positions(app);
     let group_hit = group_hover_target(app, &world, world_point);
-    let node_hit = node_hover_target(app, &world, world_point, camera.zoom);
+    let node_hit = node_hover_target(&drawn, &world, world_point, camera.zoom);
     publish_graph_hover(app, group_hit, node_hit);
     // The right button owns the zoom-to-rectangle drag. Claimed here, on the
     // press frame, because `WindowFrame` carries no press origin: a rectangle
@@ -3095,13 +3098,24 @@ fn sync_window_camera(
 /// Every node's world-space `(width, height)`, the extents the painter draws and
 /// therefore the extents the hit tests measure against. Empty with no graph open.
 ///
-/// `drawn_world_sizes` is mode-aware (in sections mode it applies the lane width
-/// cap), so the test rect matches the drawn frame instead of reaching past a
-/// capped node (graph-zoom-node-scaling, design decision 5).
+/// [`crate::layout::drawn_world_sizes`] is mode-aware (in sections mode it
+/// applies the lane width cap), so the test rect matches the drawn frame instead
+/// of reaching past a capped node (graph-zoom-node-scaling, design decision 5).
 fn graph_world_sizes(app: &App) -> Vec<(f32, f32)> {
     app.graph.as_ref().map_or_else(Default::default, |graph| {
-        crate::gui::drawn_world_sizes(app.layout_mode, graph)
+        crate::layout::drawn_world_sizes(app.layout_mode, graph)
     })
+}
+
+/// The positions the graph pane draws its nodes at: the solved/animated ones,
+/// except that an open spread group draws its members gathered on its card
+/// ([`crate::graph_group::GroupedView::drawn`]). Warmed through the cached
+/// grouping answer rather than recomputed, so the hit test and the painter read
+/// one list (ADR 40).
+fn graph_drawn_positions(app: &mut App) -> Vec<(f32, f32)> {
+    let display = app.graph_display_positions();
+    app.grouped_view()
+        .map_or(display, |view| view.drawn.clone())
 }
 
 /// The group under the window pointer, as the pane draws it: a collapsed group's
@@ -3133,7 +3147,9 @@ fn group_hover_target(
 }
 
 /// The node under the window pointer, tested against the positions that are drawn
-/// — the settle interpolation while an animation runs, not the solved ones.
+/// — the settle interpolation while an animation runs, and the gathered grid of
+/// an open spread group (`positions` is what the pane paints, see
+/// [`graph_drawn_positions`]), not the solved ones.
 ///
 /// Hit-testing is in world units against each node's own world extent
 /// (graph-zoom-node-scaling, design decision 5): the drawn frame *is* that rect
@@ -3142,16 +3158,15 @@ fn group_hover_target(
 /// node selectable when its drawn frame is only a few pixels, expanding the test
 /// rect symmetrically. First match wins.
 fn node_hover_target(
-    app: &App,
+    positions: &[(f32, f32)],
     world: &[(f32, f32)],
     world_point: Option<(f32, f32)>,
     zoom: f32,
 ) -> Option<usize> {
     let (wx, wy) = world_point?;
-    let display = app.graph_display_positions();
     let min_w = App::GRAPH_MIN_HIT_PX / zoom;
     let min_h = App::GRAPH_MIN_HIT_PX / zoom;
-    display.iter().enumerate().find_map(|(i, &(x, y))| {
+    positions.iter().enumerate().find_map(|(i, &(x, y))| {
         let (w, h) = world.get(i).copied().unwrap_or((0.0, 0.0));
         let hw = (w.max(min_w) - w) / 2.0;
         let hh = (h.max(min_h) - h) / 2.0;
@@ -3291,6 +3306,16 @@ fn handle_window_press(
     let Some((px, py)) = frame.pointer else {
         return true;
     };
+    // A gathered member is drawn away from the position the layout holds for it
+    // (its open spread group gathered it onto the card), so a drag would move a
+    // position nobody can see while the drawn body stayed put. The selection
+    // above still lands; dragging waits for the group to be closed.
+    if app
+        .grouped_view()
+        .is_some_and(|view| view.is_gathered(node_index))
+    {
+        return false;
+    }
     // A grab ends the animation: the drag must start from the final solved
     // layout, not the animated position under the cursor.
     app.cancel_graph_settle();
@@ -3826,11 +3851,15 @@ fn expanded_group_boxes(
 /// The members' union grown by [`GROUP_OUTLINE_PAD`] on every side — the same
 /// extent `gui::graph::build_group_outlines` encloses, from the same `world`
 /// slice the node hit test reads, so the outline under the pointer is the one
-/// painted (ADR 40). It reads [`Group::members_bbox`], never [`Group::bbox`]: the
-/// drawn box may have compacted to a nominal body for a spread type, which would
-/// leave the outline floating between the members instead of around them. Unlike
-/// the collapsed box it is not re-centred: an open group keeps its members where
-/// they are drawn and only wraps them.
+/// painted (ADR 40). It reads [`Group::members_bbox`], which the grouping pass
+/// publishes for the positions the members are *drawn* at — the gathered grid of
+/// an open spread group, never [`Group::bbox`], which is the compacted body.
+///
+/// The collapsed card's own box is part of the extent, because opening a group
+/// must not move the group off the point that pressed it: a gathered spread grid
+/// is smaller than the card it gathered onto, and the press point lies in that
+/// card. Unlike the collapsed box the outline is not re-centred: an open group
+/// keeps its members where they are drawn and only wraps them.
 fn group_outline_box(group: &Group, world: &[(f32, f32)]) -> (f32, f32, f32, f32) {
     let (min_x, min_y, max_x, max_y) = group.members_bbox;
     let mut member = (0.0_f32, 0.0_f32);
@@ -3838,11 +3867,18 @@ fn group_outline_box(group: &Group, world: &[(f32, f32)]) -> (f32, f32, f32, f32
         let (w, h) = world.get(member_index).copied().unwrap_or_default();
         member = (member.0.max(w), member.1.max(h));
     }
-    (
+    let outline = (
         min_x - GROUP_OUTLINE_PAD,
         min_y - GROUP_OUTLINE_PAD,
         max_x + member.0 + GROUP_OUTLINE_PAD,
         max_y + member.1 + GROUP_OUTLINE_PAD,
+    );
+    let card = group_world_box(group, world);
+    (
+        outline.0.min(card.0),
+        outline.1.min(card.1),
+        outline.2.max(card.2),
+        outline.3.max(card.3),
     )
 }
 
@@ -9798,6 +9834,138 @@ mod tests {
         assert_eq!(app.hovered_group, Some(0), "and so is its open group");
     }
 
+    /// Five `copy` circuits drawn spread over both axes — a synthetic spread `Type`
+    /// group (fixture name: `spread_copies_window`) — with an identity camera, so a
+    /// window pointer maps straight to world units. Under the default `Type` policy
+    /// the members merge into one group whose compacted card stands at their
+    /// centroid, away from every member body: the shape that made a press appear to
+    /// move the group.
+    fn spread_copies_window() -> (App, usize) {
+        use crate::graph::{Graph, GraphEdge, GraphNode, NodeKind};
+        use crate::patch::NodeId;
+        let nodes: Vec<GraphNode> = (0..5)
+            .map(|i| GraphNode {
+                id: NodeId::circuit("copy", i),
+                kind: NodeKind::Circuit,
+                circuit: "copy".to_string(),
+                instance_index: i,
+                section_index: 0,
+            })
+            .collect();
+        let edges: Vec<GraphEdge> = (1..5)
+            .map(|i| GraphEdge {
+                cable: format!("_CHAIN{i}"),
+                source: NodeId::circuit("copy", i - 1),
+                sink: NodeId::circuit("copy", i),
+            })
+            .collect();
+        let mut app = App::new();
+        app.graph = Some(Graph {
+            nodes,
+            edges,
+            ..Graph::default()
+        });
+        app.graph_positions = vec![
+            (0.0, 0.0),
+            (400.0, 0.0),
+            (0.0, 400.0),
+            (400.0, 400.0),
+            (800.0, 200.0),
+        ];
+        app.graph_camera = Some(crate::graph_render::GraphCamera::new());
+        let spread = app
+            .grouped_view()
+            .expect("a loaded graph has a grouped view")
+            .groups
+            .iter()
+            .position(|group| group.spread)
+            .expect("the fixture draws a spread type group");
+        (app, spread)
+    }
+
+    /// droid_tui-rlr: pressing a collapsed spread group leaves the drawn point under
+    /// the pointer inside the group's extent.
+    ///
+    /// The collapsed card is a compact stand-in at the members' centroid while the
+    /// members are spread across the canvas, so opening the card used to replace a
+    /// small body with an outline around the graph — the group "jumped away". The
+    /// open group gathers its members onto the card it was opened from, and its
+    /// outline covers that card, so the pressed point stays inside the group and
+    /// nothing is drawn away from the pointer.
+    #[test]
+    fn window_press_on_a_collapsed_spread_group_keeps_the_point_inside_the_group() {
+        use crate::gui::WindowFrame;
+        let contains = |extent: (f32, f32, f32, f32), point: (f32, f32)| {
+            point.0 >= extent.0 && point.0 < extent.2 && point.1 >= extent.1 && point.1 < extent.3
+        };
+        let (mut app, group_index) = spread_copies_window();
+        let world = graph_world_sizes(&app);
+        let card = {
+            let group = &app.grouped_view().expect("a grouped view").groups[group_index];
+            assert!(group.spread, "fixture guard: a two-dimensional spread");
+            assert_ne!(
+                group.bbox, group.members_bbox,
+                "fixture guard: the members sit away from the card"
+            );
+            group_world_box(group, &world)
+        };
+        let press = (card.0.midpoint(card.2), card.1.midpoint(card.3));
+        assert!(
+            contains(card, press),
+            "the collapsed card is under the pointer: {press:?} in {card:?}"
+        );
+
+        let camera = app
+            .graph_camera
+            .expect("the fixture publishes an identity camera");
+        let (px, py) = camera.world_to_pixel(press.0, press.1);
+        let (ox, oy) = graph_pane_origin(&app);
+        handle_graph_window_frame(
+            &WindowFrame {
+                pointer: Some((px + ox, py + oy)),
+                primary_pressed: true,
+                primary_down: true,
+                ..Default::default()
+            },
+            &mut app,
+        );
+        assert!(
+            app.expanded_groups.contains(&group_index),
+            "the press on the card opens the group"
+        );
+
+        let outline = group_outline_box(
+            &app.grouped_view().expect("a grouped view").groups[group_index],
+            &world,
+        );
+        assert!(
+            contains(outline, press),
+            "the point under the pointer stays inside the open group: {press:?} not in {outline:?}"
+        );
+        assert!(
+            outline.0 <= card.0
+                && outline.1 <= card.1
+                && outline.2 >= card.2
+                && outline.3 >= card.3,
+            "the open group keeps the card's extent instead of jumping away: \
+             card {card:?}, outline {outline:?}"
+        );
+        // The measured jump: the collapsed card and the open outline must share one
+        // centre. Before the gather they were 80 world units apart on the synthetic
+        // fixture (and 184.4 on `source_navigation.ini`), because the outline wrapped
+        // the members where the solver left them.
+        let centre = |extent: (f32, f32, f32, f32)| {
+            (extent.0.midpoint(extent.2), extent.1.midpoint(extent.3))
+        };
+        let (card_centre, outline_centre) = (centre(card), centre(outline));
+        assert!(
+            (card_centre.0 - outline_centre.0).abs() < 1.0
+                && (card_centre.1 - outline_centre.1).abs() < 1.0,
+            "opening the group does not move it: card centre {card_centre:?}, \
+             outline centre {outline_centre:?}"
+        );
+    }
+
     /// Spec "Isolate a group" (task 5.5): `o` restores the previous view while a
     /// group is isolated, with nothing hovered and nothing selected — the isolate
     /// draws through its members, so the hover that opened it is gone by then.
@@ -10049,7 +10217,7 @@ mod tests {
             .iter()
             .position(|n| n.circuit == "contour")
             .expect("contour node");
-        let sizes = crate::gui::drawn_world_sizes(app.layout_mode, app.graph.as_ref().unwrap());
+        let sizes = crate::layout::drawn_world_sizes(app.layout_mode, app.graph.as_ref().unwrap());
         let (x, y) = app.graph_positions[contour_idx];
         let (w, h) = sizes[contour_idx];
         let (ox, oy) = graph_pane_origin(&app);
