@@ -1832,8 +1832,8 @@ impl App {
     }
 
     /// Send the confirmed payload in the background (`y` in the modal): pick
-    /// the sender from the probed transport (`amidi -p <port> -s` preferred,
-    /// `sendmidi dev <port> syf` fallback) and fork it via
+    /// the sender from the probed transport (`sendmidi dev <port> syf`
+    /// preferred, `amidi -p <port> -s` fallback) and fork it via
     /// `App::spawn_upload`. `Err` names the failure and leaves the modal
     /// open so the user can retry or cancel.
     pub fn start_upload_send(&mut self) -> Result<(), String> {
@@ -9296,6 +9296,15 @@ mod tests {
     fn upload_test_transport() -> UploadTransport {
         UploadTransport {
             amidi: true,
+            sendmidi: true,
+            droid_port: Some("X7 MIDI 1".to_string()),
+            other_ports: Vec::new(),
+        }
+    }
+
+    fn upload_amidi_only_transport() -> UploadTransport {
+        UploadTransport {
+            amidi: true,
             sendmidi: false,
             droid_port: Some("hw:2,0,0".to_string()),
             other_ports: Vec::new(),
@@ -9552,6 +9561,10 @@ mod tests {
     fn probe_transport_line_describes_usb_and_din() {
         assert_eq!(
             upload_test_transport().transport_line(),
+            "DROID MIDI device X7 MIDI 1 via sendmidi"
+        );
+        assert_eq!(
+            upload_amidi_only_transport().transport_line(),
             "USB-MIDI hw:2,0,0 via amidi"
         );
         let din =
@@ -9609,7 +9622,18 @@ mod tests {
         app.patch = Some(upload_test_patch());
         assert!(app.open_upload_modal_with(128, upload_test_transport()));
         assert!(app.status_message.contains("128 bytes"));
+        assert!(app.status_message.contains("X7 MIDI 1"));
+        assert!(app.status_message.contains("via sendmidi"));
+    }
+
+    #[test]
+    fn open_upload_modal_with_amidi_only_transport_reports_route() {
+        let mut app = App::new();
+        app.patch = Some(upload_test_patch());
+        assert!(app.open_upload_modal_with(128, upload_amidi_only_transport()));
+        assert!(app.status_message.contains("128 bytes"));
         assert!(app.status_message.contains("hw:2,0,0"));
+        assert!(app.status_message.contains("via amidi"));
     }
 
     #[test]

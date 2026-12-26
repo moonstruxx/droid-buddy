@@ -4737,8 +4737,19 @@ mod tests {
     }
 
     fn blocked_transport() -> crate::app::UploadTransport {
+        // Both tools present on Linux, no port listed: the blocked status
+        // names the listing command that ran (`sendmidi list`).
         crate::app::UploadTransport {
-            amidi: false,
+            amidi: true,
+            sendmidi: true,
+            droid_port: None,
+            other_ports: Vec::new(),
+        }
+    }
+
+    fn blocked_amidi_only_transport() -> crate::app::UploadTransport {
+        crate::app::UploadTransport {
+            amidi: true,
             sendmidi: false,
             droid_port: None,
             other_ports: Vec::new(),
@@ -4809,7 +4820,19 @@ mod tests {
         assert!(app.upload_modal.is_some(), "modal stays for retry/cancel");
         assert!(app.upload_send.is_none(), "no process spawns");
         assert!(app.status_message.contains("Upload blocked"));
-        assert!(app.status_message.contains("amidi"));
+        assert!(app.status_message.contains("`sendmidi list`"));
+    }
+
+    #[test]
+    fn modal_y_without_path_on_amidi_only_machine_names_amidi_list() {
+        let mut app = app_with_fixture();
+        app.open_upload_modal_with(64, blocked_amidi_only_transport());
+        let quit = handle_event(&key(KeyCode::Char('y')), &mut app);
+        assert!(!quit);
+        assert!(app.upload_modal.is_some(), "modal stays for retry/cancel");
+        assert!(app.upload_send.is_none(), "no process spawns");
+        assert!(app.status_message.contains("Upload blocked"));
+        assert!(app.status_message.contains("`amidi -l`"));
     }
 
     #[test]

@@ -1538,6 +1538,15 @@ mod tests {
     fn upload_good_transport() -> crate::app::UploadTransport {
         crate::app::UploadTransport {
             amidi: true,
+            sendmidi: true,
+            droid_port: Some("X7 MIDI 1".to_string()),
+            other_ports: Vec::new(),
+        }
+    }
+
+    fn upload_amidi_only_transport() -> crate::app::UploadTransport {
+        crate::app::UploadTransport {
+            amidi: true,
             sendmidi: false,
             droid_port: Some("hw:2,0,0".to_string()),
             other_ports: Vec::new(),
@@ -1560,9 +1569,24 @@ mod tests {
         let spec = upload_confirm_spec(&app).expect("modal open");
         assert!(spec.can_send);
         assert!(spec.bytes_line.contains("1234"));
-        assert!(spec.transport_line.contains("hw:2,0,0"));
+        assert!(spec.transport_line.contains("X7 MIDI 1"));
+        assert!(spec.transport_line.contains("via sendmidi"));
         assert!(spec.missing.is_empty());
         assert!(spec.hint.contains("y:send"));
+    }
+
+    #[test]
+    fn upload_confirm_spec_names_amidi_for_amidi_only_machine() {
+        let mut app = crate::app::App::new();
+        app.upload_modal = Some(crate::app::UploadConfirm {
+            byte_count: 1234,
+            transport: upload_amidi_only_transport(),
+        });
+        let spec = upload_confirm_spec(&app).expect("modal open");
+        assert!(spec.can_send);
+        assert!(spec.transport_line.contains("hw:2,0,0"));
+        assert!(spec.transport_line.contains("via amidi"));
+        assert!(spec.missing.is_empty());
     }
 
     #[test]
@@ -1658,7 +1682,7 @@ mod tests {
         let spec = UploadConfirmSpec {
             title: " Upload patch to DROID ".into(),
             bytes_line: "1234 bytes (in-memory patch, SysEx framed)".into(),
-            transport_line: "USB-MIDI hw:2,0,0 via amidi".into(),
+            transport_line: "DROID MIDI device X7 MIDI 1 via sendmidi".into(),
             missing: Vec::new(),
             can_send: true,
             hint: " y:send n/Esc:cancel ".into(),
@@ -1671,14 +1695,32 @@ mod tests {
             paint_upload_confirm(p, c, ctx, Some(&spec));
         });
         assert!(labels.iter().any(|l| l.contains("1234")));
+        assert!(labels.iter().any(|l| l.contains("X7 MIDI 1")));
+        assert!(labels.iter().any(|l| l.contains("sendmidi")));
+    }
+
+    #[test]
+    fn upload_confirm_paints_amidi_only_line() {
+        let spec = UploadConfirmSpec {
+            title: " Upload patch to DROID ".into(),
+            bytes_line: "1234 bytes (in-memory patch, SysEx framed)".into(),
+            transport_line: "USB-MIDI hw:2,0,0 via amidi".into(),
+            missing: Vec::new(),
+            can_send: true,
+            hint: " y:send n/Esc:cancel ".into(),
+        };
+        let labels = painted_labels(Vec2::new(400.0, 300.0), |p, c, ctx| {
+            paint_upload_confirm(p, c, ctx, Some(&spec));
+        });
         assert!(labels.iter().any(|l| l.contains("hw:2,0,0")));
+        assert!(labels.iter().any(|l| l.contains("amidi")));
     }
 
     #[test]
     fn upload_progress_paints_an_opaque_card() {
         let spec = UploadProgressSpec {
             title: " Uploading patch \u{2026} ".into(),
-            status_line: "512 bytes via hw:2,0,0 (amidi) \u{2014} 1.5s elapsed".into(),
+            status_line: "512 bytes via X7 MIDI 1 (sendmidi) \u{2014} 1.5s elapsed".into(),
             spinner: '|',
             elapsed: std::time::Duration::from_millis(1500),
             hint: " transfer runs in the background \u{2014} keep working ".into(),
@@ -1691,6 +1733,7 @@ mod tests {
             paint_upload_progress(p, c, ctx, Some(&spec));
         });
         assert!(labels.iter().any(|l| l.contains("512")));
+        assert!(labels.iter().any(|l| l.contains("sendmidi")));
     }
 
     #[test]
