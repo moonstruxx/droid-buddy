@@ -513,7 +513,7 @@ pub enum GraphWindowRequest {
 /// an ALSA `hw:N,M` token from `amidi -l`, or a device name from
 /// `sendmidi list`. `other_ports` are the remaining listed entries (DIN MIDI
 /// candidates). `amidi`/`sendmidi` record tool presence on `PATH`; discovery
-/// prefers `amidi` whenever it exists.
+/// prefers `sendmidi` whenever it exists and falls back to `amidi`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UploadTransport {
     pub amidi: bool,
@@ -540,7 +540,7 @@ impl UploadTransport {
         if self.droid_port.is_none() && self.other_ports.is_empty() {
             // Name the listing command that actually ran (or would run): a
             // sendmidi device list is not an `amidi -l` port list.
-            if !self.amidi && self.sendmidi {
+            if self.sendmidi {
                 out.push("no MIDI port detected (`sendmidi list` is empty)".to_string());
             } else if self.amidi {
                 out.push("no MIDI port detected (`amidi -l` is empty)".to_string());
@@ -551,34 +551,27 @@ impl UploadTransport {
         out
     }
 
-    /// Program and argument prefix for one send. `amidi` addresses an ALSA
-    /// port (`-p <port> -s <file>`), `sendmidi` a device name (`dev <name> syf
-    /// <file>`). The tool that produced the port list decides, so a DIN port
-    /// from `amidi -l` is never handed to `sendmidi` just because both tools
-    /// happen to be installed. Callers gate on [`Self::can_send`] first.
+    /// Program and argument prefix for one send. `sendmidi` addresses a
+    /// device name (`dev <name> syf <file>`), `amidi` an ALSA port
+    /// (`-p <port> -s <file>`). `sendmidi` wins when both tools are present
+    /// (matching the listing command that ran); an `amidi`-only machine is
+    /// unchanged. Callers gate on [`Self::can_send`] first.
     pub fn send_command(&self, port: &str) -> (&'static str, Vec<String>) {
-        if self.amidi {
-            (
-                "amidi",
-                vec!["-p".to_string(), port.to_string(), "-s".to_string()],
-            )
-        } else {
+        if self.sendmidi {
             (
                 "sendmidi",
                 vec!["dev".to_string(), port.to_string(), "syf".to_string()],
+            )
+        } else {
+            (
+                "amidi",
+                vec!["-p".to_string(), port.to_string(), "-s".to_string()],
             )
         }
     }
 
     /// One-line transport description for the confirm modal.
     pub fn transport_line(&self) -> String {
-        let tool = if self.amidi {
-            "amidi"
-        } else if self.sendmidi {
-            "sendmidi"
-        } else {
-            ""
-        };
         let Some(port) = self
             .droid_port
             .as_deref()
@@ -586,13 +579,14 @@ impl UploadTransport {
         else {
             return String::from("no transport detected");
         };
-        if tool.is_empty() {
+        if self.sendmidi {
+            // `sendmidi list` yields device names, not ALSA `hw:` port tokens.
             let kind = if self.droid_port.is_some() {
-                "USB-MIDI"
+                "DROID MIDI device"
             } else {
-                "DIN MIDI"
+                "MIDI device"
             };
-            return format!("{kind} {port} (no MIDI tool installed)");
+            return format!("{kind} {port} via sendmidi");
         }
         if self.amidi {
             let kind = if self.droid_port.is_some() {
@@ -600,15 +594,14 @@ impl UploadTransport {
             } else {
                 "DIN MIDI"
             };
-            return format!("{kind} {port} via {tool}");
+            return format!("{kind} {port} via amidi");
         }
-        // `sendmidi list` yields device names, not ALSA `hw:` port tokens.
         let kind = if self.droid_port.is_some() {
-            "DROID MIDI device"
+            "USB-MIDI"
         } else {
-            "MIDI device"
+            "DIN MIDI"
         };
-        format!("{kind} {port} via {tool}")
+        format!("{kind} {port} (no MIDI tool installed)")
     }
 }
 
@@ -669,8 +662,8 @@ pub fn parse_sendmidi_list(output: &str) -> (Option<String>, Vec<String>) {
 /// Build the transport from probe parts (pure seam for tests: `amidi_list`
 /// is the stdout of `amidi -l`, `sendmidi_list` the stdout of `sendmidi
 /// list`, and the bools are tool presence on `PATH`). A caller normally runs
-/// only one listing command; when both outputs are supplied the `amidi` list
-/// wins, matching [`detect_upload_transport`]'s preference.
+/// only one listing command; when both outputs are supplied the `sendmidi`
+/// list wins, matching [`detect_upload_transport`]'s preference.
 pub fn probe_upload_transport(
     amidi_list: Option<&str>,
     sendmidi_list: Option<&str>,
@@ -678,8 +671,8 @@ pub fn probe_upload_transport(
     has_sendmidi: bool,
 ) -> UploadTransport {
     let (droid_port, other_ports) = match (amidi_list, sendmidi_list) {
-        (Some(out), _) => parse_amidi_list(out),
-        (None, Some(out)) => parse_sendmidi_list(out),
+        (_, Some(out)) => parse_sendmidi_list(out),
+        (Some(out), None) => parse_amidi_list(out),
         (None, None) => (None, Vec::new()),
     };
     UploadTransport {
@@ -719,21 +712,21 @@ fn command_stdout(cmd: &str, args: &[&str]) -> Option<String> {
         .and_then(|out| String::from_utf8(out.stdout).ok())
 }
 
-/// Run the preflight probe: `amidi -l` when `amidi` is present, otherwise
-/// `sendmidi list` when `sendmidi` is present, plus tool presence. Never runs
+/// Run the preflight probe: `sendmidi list` when `sendmidi` is present,
+/// otherwise `amidi -l` when `amidi` is present, plus tool presence. Never runs
 /// a MIDI command when neither tool exists, and never fails — an absent tool
 /// or command just yields `false`/`None`, which the modal reports as missing
 /// reasons.
 pub fn detect_upload_transport() -> UploadTransport {
     let has_amidi = command_present("amidi");
     let has_sendmidi = command_present("sendmidi");
-    let amidi_list = if has_amidi {
-        command_stdout("amidi", &["-l"])
+    let sendmidi_list = if has_sendmidi {
+        command_stdout("sendmidi", &["list"])
     } else {
         None
     };
-    let sendmidi_list = if !has_amidi && has_sendmidi {
-        command_stdout("sendmidi", &["list"])
+    let amidi_list = if !has_sendmidi && has_amidi {
+        command_stdout("amidi", &["-l"])
     } else {
         None
     };
@@ -9401,16 +9394,35 @@ mod tests {
     }
 
     #[test]
-    fn probe_transport_prefers_amidi_list_when_both_tools_exist() {
+    fn probe_transport_prefers_sendmidi_list_when_both_tools_exist() {
         let transport = super::probe_upload_transport(
             Some("hw:2,0,0  X7 MIDI 1\n"),
             Some("X7 MIDI 1\n"),
             true,
             true,
         );
+        assert_eq!(transport.droid_port.as_deref(), Some("X7 MIDI 1"));
+        assert!(transport.other_ports.is_empty());
+        assert_eq!(
+            transport.transport_line(),
+            "DROID MIDI device X7 MIDI 1 via sendmidi"
+        );
+        let (program, args) = transport.send_command("X7 MIDI 1");
+        assert_eq!(program, "sendmidi");
+        assert_eq!(args, vec!["dev", "X7 MIDI 1", "syf"]);
+    }
+
+    #[test]
+    fn probe_transport_falls_back_to_amidi_list_for_amidi_only_machine() {
+        let transport =
+            super::probe_upload_transport(Some("hw:2,0,0  X7 MIDI 1\n"), None, true, false);
         assert_eq!(transport.droid_port.as_deref(), Some("hw:2,0,0"));
         assert!(transport.other_ports.is_empty());
+        assert!(transport.can_send());
         assert_eq!(transport.transport_line(), "USB-MIDI hw:2,0,0 via amidi");
+        let (program, args) = transport.send_command("hw:2,0,0");
+        assert_eq!(program, "amidi");
+        assert_eq!(args, vec!["-p", "hw:2,0,0", "-s"]);
     }
 
     #[test]
@@ -9428,11 +9440,17 @@ mod tests {
 
     #[test]
     fn send_command_follows_the_tool_that_listed_the_ports() {
-        // Both tools installed, only a DIN port listed by `amidi -l`: the ALSA
-        // token must go to amidi, never to `sendmidi dev`.
-        let din =
-            super::probe_upload_transport(Some("hw:3,0,0  USB Audio MIDI 1\n"), None, true, true);
-        let (program, args) = din.send_command("hw:3,0,0");
+        // Both tools installed, sendmidi listed the device: `sendmidi dev
+        // <name> syf` wins over the amidi fallback.
+        let both = super::probe_upload_transport(None, Some("X7 MIDI 1\n"), true, true);
+        let (program, args) = both.send_command("X7 MIDI 1");
+        assert_eq!(program, "sendmidi");
+        assert_eq!(args, vec!["dev", "X7 MIDI 1", "syf"]);
+
+        // amidi-only: the ALSA token goes to `amidi -p <port> -s`.
+        let amidi_only =
+            super::probe_upload_transport(Some("hw:3,0,0  USB Audio MIDI 1\n"), None, true, false);
+        let (program, args) = amidi_only.send_command("hw:3,0,0");
         assert_eq!(program, "amidi");
         assert_eq!(args, vec!["-p", "hw:3,0,0", "-s"]);
 
@@ -9476,6 +9494,22 @@ mod tests {
         let reasons = transport.missing_reasons();
         assert_eq!(reasons.len(), 1);
         assert!(reasons[0].contains("`sendmidi list`"));
+    }
+
+    #[test]
+    fn probe_transport_both_tools_missing_reason_names_sendmidi_list() {
+        let transport = super::probe_upload_transport(None, Some(""), true, true);
+        let reasons = transport.missing_reasons();
+        assert_eq!(reasons.len(), 1);
+        assert!(reasons[0].contains("`sendmidi list`"));
+    }
+
+    #[test]
+    fn probe_transport_amidi_only_missing_reason_names_amidi_list() {
+        let transport = super::probe_upload_transport(Some(""), None, true, false);
+        let reasons = transport.missing_reasons();
+        assert_eq!(reasons.len(), 1);
+        assert!(reasons[0].contains("`amidi -l`"));
     }
 
     #[cfg(windows)]
@@ -9523,6 +9557,12 @@ mod tests {
         let din =
             super::probe_upload_transport(Some("hw:3,0,0  USB Audio MIDI 1\n"), None, true, false);
         assert_eq!(din.transport_line(), "DIN MIDI hw:3,0,0 via amidi");
+        let sendmidi_din =
+            super::probe_upload_transport(None, Some("USB Audio MIDI 1\n"), false, true);
+        assert_eq!(
+            sendmidi_din.transport_line(),
+            "MIDI device USB Audio MIDI 1 via sendmidi"
+        );
         assert_eq!(
             upload_blocked_transport().transport_line(),
             "no transport detected"
