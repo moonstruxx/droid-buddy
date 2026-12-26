@@ -10,7 +10,7 @@ sequentially even where `depends_on` is empty.
 
 ## 2. Documentation
 
-- [ ] 2.1 Update `docs/uploading.md` and `docs/platforms.md`: the discovery order now lists `sendmidi list` first with `amidi -l` as the fallback on Linux, the prerequisites matrix names both tools for Linux, and the port-vocabulary paragraph and its example modal lines (`via sendmidi` / `via amidi`) match the code. Verify that no page still says `amidi` wins when both exist and that every tool name and command string matches `src/app.rs`. <!-- agent: fullstack-engineer.fast, depends_on: [1.2], touches: [docs/uploading.md, docs/platforms.md] -->
+- [x] 2.1 Update `docs/uploading.md` and `docs/platforms.md`: the discovery order now lists `sendmidi list` first with `amidi -l` as the fallback on Linux, the prerequisites matrix names both tools for Linux, and the port-vocabulary paragraph and its example modal lines (`via sendmidi` / `via amidi`) match the code. Verify that no page still says `amidi` wins when both exist and that every tool name and command string matches `src/app.rs`. <!-- agent: fullstack-engineer.fast, depends_on: [1.2], touches: [docs/uploading.md, docs/platforms.md] -->
 - [ ] 2.2 Regenerate `ARCHITECTURE.md` with the repo's `/make-architecture` target so the MIDI transport section records the `sendmidi`-first Linux discovery order and the `amidi` fallback. Verify the regenerated file contains no stale "`amidi` wins when both exist" claim and that the generated file matches the template output. <!-- agent: fullstack-engineer.fast, depends_on: [2.1], touches: [ARCHITECTURE.md] -->
 
 **Total: 4 tasks**

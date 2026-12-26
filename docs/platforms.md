@@ -16,7 +16,7 @@ before you download a build. New to the app? Start with
 |---|---|---|---|
 | Load and inspect patches, all views | yes | yes | yes |
 | Config, labels, favourites, plugins | yes | yes | yes |
-| MIDI SysEx upload | yes, with `amidi` or `sendmidi` | yes, with `sendmidi` | yes, with `sendmidi` |
+| MIDI SysEx upload | yes, with `sendmidi` (preferred) or `amidi` | yes, with `sendmidi` | yes, with `sendmidi` |
 | Other drives in the picker | no | yes, at a drive root | no |
 | Prebuilt download | none, build from source | x86_64 zip with `droid_tui.exe` | universal `.app` zip |
 | Release performance gate | yes | not run | not run |
@@ -87,26 +87,31 @@ find there.
 
 | OS | Tool | How to get it |
 |---|---|---|
-| Linux | `amidi` | part of `alsa-utils`: `sudo apt install alsa-utils` (Debian/Ubuntu), `sudo dnf install alsa-utils` (Fedora), `sudo pacman -S alsa-utils` (Arch) |
+| Linux | `sendmidi` (preferred) or `amidi` | download `sendmidi` from the [SendMIDI releases](https://github.com/gbevin/SendMIDI/releases) and put the binary on your `PATH`; `amidi` is the fallback and is part of `alsa-utils`: `sudo apt install alsa-utils` (Debian/Ubuntu), `sudo dnf install alsa-utils` (Fedora), `sudo pacman -S alsa-utils` (Arch) |
 | macOS | `sendmidi` | download from the [SendMIDI releases](https://github.com/gbevin/SendMIDI/releases) and put the binary on your `PATH` |
 | Windows | `sendmidi.exe` | same download; put `sendmidi.exe` on your `PATH` |
 
 On Windows the presence check accepts `sendmidi.exe`, `sendmidi.cmd`
 and `sendmidi.bat`, so a `sendmidi.exe` install counts as `sendmidi`.
-On Linux your user must be able to open the raw MIDI device. A desktop
-session normally grants that; on a minimal setup, add yourself to the
-`audio` group and log in again.
+On Linux the app prefers `sendmidi` and falls back to `amidi`. `sendmidi`
+addresses the device through the ALSA sequencer by name; `amidi` opens the
+raw MIDI device, so on an `amidi`-only setup your user must be able to open
+it. A desktop session normally grants that; on a minimal setup, add
+yourself to the `audio` group and log in again.
 
 ### Discovery order
 
-1. If `amidi` is present, ports come from `amidi -l` and look like
-   `hw:1,0`.
-2. Otherwise, if `sendmidi` is present, ports come from
-   `sendmidi list`, one device name per line.
+1. If `sendmidi` is present, ports come from `sendmidi list`, one
+   device name per line.
+2. Otherwise, if `amidi` is present, ports come from `amidi -l` and look
+   like `hw:1,0`.
 3. If neither tool is present, there are no ports, the confirm modal
    offers no `y` path, and the status names the missing tool.
 
-`amidi` wins when both exist; it is the native ALSA path on Linux.
+`sendmidi` wins when both exist: it addresses the ALSA MIDI device by its
+sequencer name, which also works when the rawmidi node is claimed by
+another client or is virtual. `amidi` is the fallback and opens the raw
+device.
 
 **The two tools do not speak the same port language.** An `amidi` port
 is an ALSA token (`hw:1,0`); a `sendmidi` port is a device name
@@ -116,8 +121,8 @@ the transport — `USB-MIDI hw:1,0 via amidi` or `DROID MIDI device
 X7 MIDI 1 via sendmidi` — and that is where to look when a port is
 not the one you expected.
 
-The sends themselves are `amidi -p <port> -s <file>` and
-`sendmidi dev <port> syf <file>`, invoked directly with no shell. See
+The sends themselves are `sendmidi dev <port> syf <file>` (preferred) or
+`amidi -p <port> -s <file>`, invoked directly with no shell. See
 [Uploading](uploading.md) for the flow, the confirm modal, and what
 the app does and does not read back.
 

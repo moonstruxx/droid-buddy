@@ -20,12 +20,14 @@ is there.
 
 | OS | Tool | How to get it |
 |---|---|---|
-| Linux | `amidi` | part of `alsa-utils` — `sudo apt install alsa-utils` on Debian/Ubuntu, `sudo dnf install alsa-utils` on Fedora, `sudo pacman -S alsa-utils` on Arch. `sendmidi` also works. |
+| Linux | `sendmidi` (preferred) or `amidi` | download `sendmidi` from the [SendMIDI releases](https://github.com/gbevin/SendMIDI/releases) and put the binary on your `PATH`; `amidi` is the fallback and is part of `alsa-utils` — `sudo apt install alsa-utils` on Debian/Ubuntu, `sudo dnf install alsa-utils` on Fedora, `sudo pacman -S alsa-utils` on Arch. |
 | macOS | `sendmidi` | download from the [SendMIDI releases](https://github.com/gbevin/SendMIDI/releases) and put the binary on your `PATH`. |
 | Windows | `sendmidi.exe` | same download; `sendmidi.exe` on `PATH` counts as `sendmidi`. `sendmidi.cmd` and `sendmidi.bat` are accepted too. |
 
-On Linux your user must be able to open the raw MIDI device; a desktop
-session normally grants that. [Platforms → MIDI upload
+On Linux the app prefers `sendmidi` and falls back to `amidi`. `sendmidi`
+addresses the device through the ALSA sequencer by name; `amidi` opens the
+raw MIDI device, so with `amidi` your user must be able to open it — a
+desktop session normally grants that. [Platforms → MIDI upload
 prerequisites](platforms.md#midi-upload-prerequisites) has the group
 advice and the per-distribution packages.
 
@@ -33,12 +35,15 @@ advice and the per-distribution packages.
 
 Ports are discovered in this order:
 
-1. `amidi` present → `amidi -l`. Ports look like `hw:1,0`.
-2. Otherwise `sendmidi` present → `sendmidi list`, one device name per
-   line.
+1. `sendmidi` present → `sendmidi list`, one device name per line. Ports
+   look like `DROID` or `X7 MIDI 1`.
+2. Otherwise `amidi` present → `amidi -l`. Ports look like `hw:1,0`.
 3. Neither present → no ports, and the modal names the missing tool.
 
-`amidi` wins when both exist; it is the native ALSA path on Linux.
+`sendmidi` wins when both exist: it addresses the ALSA MIDI device by its
+sequencer name, which also works when the rawmidi node is claimed by
+another client or is virtual. `amidi` is the fallback on an `amidi`-only
+machine and opens the raw device.
 
 - **USB-MIDI**: auto-detected (the DROID/X7 entry in the port list).
 - **DIN MIDI**: explicit port.
@@ -50,8 +55,8 @@ uses, so the confirm modal and status bar name the tool — `USB-MIDI
 hw:1,0 via amidi` versus `DROID MIDI device X7 MIDI 1 via sendmidi` —
 and that is the line to read when the port is not the one you expected.
 
-The send is `amidi -p <port> -s <file>` (preferred) or `sendmidi dev
-<port> syf <file>` — directly, no shell. If the tool or the hardware is
+The send is `sendmidi dev <port> syf <file>` (preferred) or `amidi -p
+<port> -s <file>` — directly, no shell. If the tool or the hardware is
 missing, the modal names what is missing instead of silently skipping.
 
 ## Payload
