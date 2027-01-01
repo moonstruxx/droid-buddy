@@ -35,7 +35,17 @@ The send SHALL run without freezing the loop, show waiting-bar progress, and end
 
 ### Requirement: Both transports, explicit failures
 
-USB-MIDI (X7 autodetect) and DIN MIDI SHALL both be reachable on every supported platform; missing tools or hardware SHALL surface as a status error naming what is absent. Port discovery SHALL use `amidi -l` where `amidi` exists and SHALL fall back to `sendmidi list` when it does not, so a machine with only `sendmidi` installed still offers ports. Tool detection SHALL resolve platform executable extensions, so `sendmidi.exe` on Windows counts as present. Because the two tools address ports differently (`hw:1,0` versus a device name), the confirm modal and the status SHALL name the tool that carries the send.
+USB-MIDI (X7 autodetect) and DIN MIDI SHALL both be reachable on every supported platform; missing tools or hardware SHALL surface as a status error naming what is absent. Port discovery SHALL use `sendmidi list` where `sendmidi` exists and SHALL fall back to `amidi -l` when it does not, so a machine with both tools addresses the device by name. Tool detection SHALL resolve platform executable extensions, so `sendmidi.exe` on Windows counts as present. Because the two tools address ports differently (`hw:1,0` versus a device name), the confirm modal and the status SHALL name the tool that carries the send.
+
+#### Scenario: Linux prefers sendmidi when both tools exist
+
+- **WHEN** both `sendmidi` and `amidi` are on `PATH` and `sendmidi list` names a DROID device
+- **THEN** the discovered ports are the `sendmidi` device names, the confirm modal names `sendmidi` as the transport, and the send command is `sendmidi dev <name> syf <file>`
+
+#### Scenario: amidi-only Linux machine
+
+- **WHEN** `sendmidi` is absent, `amidi` is present, and `amidi -l` lists a `hw:` port
+- **THEN** the discovered ports are the `amidi` `hw:` tokens, the confirm modal names `amidi`, and the send command is `amidi -p <port> -s <file>`
 
 #### Scenario: No hardware connected
 
