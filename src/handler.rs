@@ -966,25 +966,7 @@ fn handle_focus_routing_key(key: &KeyEvent, app: &mut App) -> Option<bool> {
     // view. The maximize-restore, overlay, filter, and armed-prefix Esc paths
     // all returned above.
     //
-    // A minimap region zoom in flight is the graph pane's own transient state,
-    // so Esc drops that first and keeps the view open — the next Esc closes the
-    // pane as before. Checked here because this is where the pane's Esc lives;
-    // the graph key table below never sees an Esc that reached this far.
-    if key.code == KeyCode::Esc && app.minimap_drag.take().is_some() {
-        app.status_message = String::from("Minimap zoom cancelled");
-        return Some(false);
-    }
-    // A zoom-to-rectangle drag on the canvas is the same transient state: Esc
-    // drops the rectangle and leaves the view (and the camera) as it was.
-    if key.code == KeyCode::Esc && app.graph_zoom_rect.take().is_some() {
-        app.status_message = String::from("Zoom rectangle cancelled");
-        return Some(false);
-    }
-    // The module UI's minimap marquee is the same kind of transient state on its
-    // own pane (module-ui-navigation D4): Esc drops the marquee, leaves the zoom
-    // and the pane untouched, and the next Esc closes the view as before.
-    if key.code == KeyCode::Esc && app.physical_minimap_drag.take().is_some() {
-        app.status_message = String::from("Minimap marquee cancelled");
+    if cancel_transient_esc(key, app) {
         return Some(false);
     }
     let shift = key.modifiers.shift;
@@ -1025,6 +1007,29 @@ fn handle_focus_routing_key(key: &KeyEvent, app: &mut App) -> Option<bool> {
         return Some(false);
     }
     None
+}
+
+/// Esc drops a focused pane's in-flight transient state before it would close
+/// the view, and reports whether it did. A minimap region zoom on the graph, a
+/// zoom-to-rectangle drag on the graph canvas, and the module UI's minimap
+/// marquee (module-ui-navigation D4) each consume the first Esc.
+fn cancel_transient_esc(key: &KeyEvent, app: &mut App) -> bool {
+    if key.code != KeyCode::Esc {
+        return false;
+    }
+    if app.minimap_drag.take().is_some() {
+        app.status_message = String::from("Minimap zoom cancelled");
+        return true;
+    }
+    if app.graph_zoom_rect.take().is_some() {
+        app.status_message = String::from("Zoom rectangle cancelled");
+        return true;
+    }
+    if app.physical_minimap_drag.take().is_some() {
+        app.status_message = String::from("Minimap marquee cancelled");
+        return true;
+    }
+    false
 }
 
 fn handle_optimizer_pane_key(key: &KeyEvent, app: &mut App) -> Option<bool> {

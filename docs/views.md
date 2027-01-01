@@ -189,8 +189,9 @@ the drawn cells.
   a modifier-eligible cell holds momentarily; `m` on the hovered
   component (or `Ctrl+Shift+Click`) latches until `Esc`.
 - `+`/`-` cycle zoom presets (75–200 %), arrows pan when the rack
-  overflows, the wheel adjusts a knob/fader and zooms about the pointer
-  elsewhere, `s` toggles the skeleton reference presentation, `p` opens
+  overflows, middle-drag pans, the wheel adjusts a knob/fader and zooms
+  about the pointer elsewhere (`Ctrl`+wheel zooms about the pointer
+  anywhere), `s` toggles the skeleton reference presentation, `p` opens
   the [performance view](#performance-view), `R` resets all element
   states, `e` edits the label (or opens validation).
 - `c` centres the focused element (or the rack with nothing focused),
@@ -213,18 +214,24 @@ pane, keeping selection and scroll.
 ## Signal-flow graph (`g g`)
 
 Circuits as nodes, virtual `_cable` connections as directed edges,
-banner groups as cluster containers — laid out by the deterministic
-column arrangement by default (titles are fixed screen-space text,
-and a box without room for one draws none; `h` toggles the retained
-force solver, `a` applies the active arrangement and cycles the
-layout).
+banner groups as cluster containers — laid out by the pane-aspect-aware
+sections arrangement by default (titles are fixed screen-space text,
+and a box without room for one draws none; sections mode draws no
+cluster boxes). `h` toggles through column → force → sections, `a`
+applies the active arrangement and cycles Column-Strict →
+Column-Barycenter → Force → Sections, and `S` opens the active
+arrangement's forces panel; the column and force arrangements stay
+selectable via `[layout] mode`.
 ![Signal-flow graph](assets/graph.png)
 
 - Drag a node to re-settle its neighborhood; `x` toggles processing
   for the hovered circuit; `p` pins/unpins the hovered node.
 - `c` centers the graph, `Shift+c` refits and centers; `+`/`-` zoom,
-  arrows pan, clicking the minimap pans to the clicked point, and dragging
-  a rectangle across the minimap zooms the camera to that region. The
+  arrows pan. Middle-drag and `Ctrl`+drag pan the camera, right-drag
+  draws a rectangle that frames the graph on release, and left-drag on
+  empty canvas marquee-selects nodes; `Shift+Z` frames the selection.
+  Clicking the minimap pans to the clicked point, and dragging a
+  rectangle across the minimap zooms the camera to that region. The
   minimap is drawn at every zoom, so both gestures stay available.
 - `Shift+F` filters to the hovered node's upstream-dependency subgraph
   (`Esc` clears the filter first); `i` toggles the influence filter.
@@ -236,14 +243,19 @@ layout).
 
 ### Same-type grouping
 
-Circuits of one type that stack in the drawing, or sit within two cable
-hops of each other, collapse into a single labelled box — `encoder
-×24` — and their cables aggregate onto it; a component with fewer than
-five members stays individual. Hovering a box peeks at its contents, a
-click or `Enter` expands it in place, `o` isolates the group (its
-immediate neighbours dimmed), and `Shift+O` turns grouping off for the
-whole graph. The `[graph]` table in `config.toml` carries
-`group_enabled` and `min_group_size`.
+Circuits of one type collapse into a single labelled box — `encoder
+×24` — and their cables aggregate onto it; a population below
+`min_group_size` (five by default) stays individual. The default `type`
+policy groups every circuit of a kind; `group_by = "run"` groups only
+same-type circuits that stack in the drawing or sit within two cable
+hops of each other. When the members' union is thin on at least one
+axis (a row or a column), the box encloses them; a two-dimensional spread
+draws one nominal box at the member centroid, and opening it gathers its
+members into a compact grid on that box. Hovering a box peeks at its
+contents, a click or `Enter` expands it in place, `o` isolates the group
+(its immediate neighbours dimmed), and `Shift+O` turns grouping off for
+the whole graph. The `[graph]` table in `config.toml` carries
+`group_enabled`, `min_group_size` and `group_by`.
 
 ## Latency optimizer (`g o`)
 

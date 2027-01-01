@@ -13,6 +13,7 @@ coloring), `g f` (rack fit).
 | `j`/`k` | navigate |
 | `click` | focus element across source + graph |
 | `Enter`/`Space` | toggle component |
+| `Ctrl+Enter` | toggle element LED |
 | `+`/`-` | zoom presets |
 | `Shift+F` | fit written labels, each in its cell (rack may pan) |
 | `g f` | fit whole rack to pane (overview) |
@@ -23,6 +24,8 @@ coloring), `g f` (rack fit).
 | `a` | cycle label presentation |
 | `arrows` | pan rack on overflow |
 | `wheel` | adjust knob/fader, else zoom about pointer |
+| `Ctrl+wheel` | zoom about pointer |
+| `middle-drag` | pan rack |
 | `s` | toggle skeleton presentation |
 | `m` | latch modifier on hovered component |
 | `e` | edit label / validation modal |
@@ -75,15 +78,22 @@ zoom, and on any other pane it does nothing.
 | `c` / `Shift+c` | center graph / fit and center |
 | `h` | toggle column/force layout |
 | `a` | apply arrangement / cycle layouts |
+| `Shift+Z` | frame selected nodes |
 | `Shift+F` / `i` | dependency filter / influence filter |
 | `o` | isolate group |
 | `Enter` | expand/collapse group |
 | `Shift+O` | toggle grouping |
+| `S` | toggle forces panel (force/sections) |
+| `g s` | open select-state menu |
 | `+`/`-`, `arrows` | camera zoom / pan |
+| `right-drag` | zoom to dragged rectangle |
+| `Ctrl+drag` | pan camera |
+| `middle-drag` | pan camera |
 | `click minimap` | pan camera to clicked position |
 | `drag minimap` | zoom to the dragged region |
 | `Alt+[`/`Alt+]` | cable tension (force solver) |
 | `e` / `d` | edit label / diff overlay |
+| `U` / `y` / `n` | upload confirm / send / cancel |
 | `Esc` | close graph |
 
 ## Optimizer

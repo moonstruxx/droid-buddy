@@ -242,7 +242,7 @@ pub struct Rect {
 /// input contract in one place without that churn.
 ///
 /// `ctrl` covers Control **and** Command (egui reports both as "command" on
-/// macOS), the same pairing [`crate::handler::winit_modifiers`] applies. A
+/// macOS), the same pairing `handler::winit_modifiers` applies. A
 /// Ctrl+primary drag is the mouse pan gesture and must not select, marquee or
 /// drag a node; the secondary button owns the zoom-to-rectangle drag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

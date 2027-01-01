@@ -21,7 +21,7 @@ performance_scale = 1.0
 # per_circuit = { vco = 1.5 }
 
 [layout]
-mode = "column"      # or "force"
+mode = "sections"   # or "column" / "force"
 ordering = "strict"  # or "barycenter"
 
 [graph]
@@ -71,9 +71,10 @@ comes from theme tokens — no hardcoded RGB.
 
 ### `[layout]`
 
-- `mode` (`column` default / `force` / `sections`): the graph
-  arrangement — the deterministic column layout, the force solver, or
-  the sections solver. `h` on the graph pane cycles it at runtime.
+- `mode` (`sections` default / `column` / `force`): the graph
+  arrangement — the pane-aspect-aware sections solver, the
+  deterministic column layout, or the force solver. `h` on the graph
+  pane cycles it at runtime.
 - `ordering` (`strict` default / `barycenter` / `patch`): within-column
   node order for the column arrangement.
 - `slice_force` / `section_force` (floats, default `SLICE_K` /

@@ -71,14 +71,15 @@ Curated from the capability specs under [`openspec/specs/`](openspec/specs/)
 - **Signal-flow graph** (`g g`,
   [views](docs/views.md#signal-flow-graph-g-g)) — circuits as nodes,
   virtual `_cable` connections as directed edges, banner groups as
-  clusters; deterministic column layout by default, force solver on `h`,
-  node dragging, topology-error highlighting, wiring-outlier detection.
+  clusters; pane-aspect-aware sections layout by default (`h` cycles
+  column, force and sections), node dragging, topology-error highlighting,
+  wiring-outlier detection.
 - **Latency optimizer** (`g o`,
   [views](docs/views.md#latency-optimizer-g-o)) — proposes section
   reorderings that reduce forward-loop latency; preview, compare, export
   to `*-latopt.ini`.
 - **Validation modal** (`e`,
-  [views](docs/views.md#validation-modal-e)) — 9 schema-authoritative
+  [views](docs/views.md#validation-modal-e)) — 12 schema-authoritative
   checks against the embedded DROID circuit schema; errors gate the load,
   warnings/hints still load.
 - **Patch diff** (`g d`, then `d`,
@@ -89,8 +90,8 @@ Curated from the capability specs under [`openspec/specs/`](openspec/specs/)
   (your patch files are never modified).
 - **Select-state menu** (`g s`,
   [views](docs/views.md#select-state-menu-g-s)) — assume `select` values
-  and watch the graph reclassify; **dependency filter** (`f`) — isolate a
-  node's upstream producers.
+  and watch the graph reclassify; **dependency filter** (`Shift+F`) —
+  isolate a node's upstream producers.
 - **Upload to hardware** (`U`, [uploading](docs/uploading.md)) — one-way
   MIDI SysEx send (USB/DIN) with confirm modal and progress. Nothing is
   ever read back; component state stays simulated.
@@ -102,8 +103,8 @@ Curated from the capability specs under [`openspec/specs/`](openspec/specs/)
 
 Planned work is tracked as [GitHub
 Issues](https://github.com/moonstruxx/droid-buddy/issues) and OpenSpec
-changes under [`openspec/changes/`](openspec/changes/) — right now the
-only active change is this documentation itself; everything else lives in
+changes under [`openspec/changes/`](openspec/changes/) — active changes
+live there, finished ones move to
 [`openspec/changes/archive/`](openspec/changes/archive/).
 
 Tell us what hurts:
@@ -157,12 +158,18 @@ Windows, Xcode command line tools on macOS, `build-essential` and
 Full onboarding: [docs/contributing.md](docs/contributing.md).
 
 1. **Setup** — clone, `git submodule update --init`, `cargo build`.
-2. **Four gates** — all must exit 0 before reporting completion:
+2. **Gates** — all must exit 0 before reporting completion:
    ```sh
    cargo fmt --check
    cargo clippy --all-targets --all-features --locked -- -D warnings
+   RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
+   python3 scripts/codehealth.py
+   python3 tools/acquire_geometry.py --check
    cargo test --locked
    cargo build --release --locked
+   cargo test --release --test perf_gate --locked
+   cargo run --release --locked --quiet -- --self-test fixtures/own_buttons.ini
+   cargo build --manifest-path tools/screenshots/Cargo.toml --locked
    ```
 3. **Derived docs rule** — `ARCHITECTURE.md` and `DESIGN.md` are
    *generated*, never hand-edit them. Regenerate via `/make-*`; flag stale

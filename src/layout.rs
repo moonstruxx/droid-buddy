@@ -1637,7 +1637,7 @@ pub fn node_world_sizes(graph: &Graph) -> Vec<(f32, f32)> {
 ///
 /// Outside sections mode this is exactly [`node_world_sizes`]. In sections mode
 /// each width is clamped to [`SECTIONS_LANE_MAX_NODE_W`], the same cap
-/// [`sections_lanes`] uses when it sizes the lanes, so a wide node's drawn body
+/// `sections_lanes` uses when it sizes the lanes, so a wide node's drawn body
 /// never outgrows the lane the solver reserved for it (its label then simply
 /// ellipsizes a little more, ADR 43). The cap is scoped to sections mode because
 /// the layout is solved once at build time while zoom is a render-time concern: an
